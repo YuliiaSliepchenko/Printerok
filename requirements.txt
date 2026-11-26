@@ -1,0 +1,7 @@
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9
+# Telegram AI Admin (optional at runtime: without it / without ANTHROPIC_API_KEY the bot works with commands only)
+anthropic>=2.14
+# tests
+pytest>=8

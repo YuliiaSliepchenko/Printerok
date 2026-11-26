@@ -1,0 +1,292 @@
+"""Telegram AI Admin (TASK 8–9; acceptance checks 41–44).
+
+The language model is replaced by a scripted fake client: these tests check OUR side — access control, that every tool goes
+through the shared services, the confirmation flow, and that changes made in Telegram show up on the site and vice versa.
+A live Claude / Telegram round trip needs real keys and is NOT covered here (reported as blocked, see PROGRESS.md).
+"""
+import itertools
+import re
+import struct
+import zlib
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import ai_admin, config, db, drops, telegram
+from app.main import app
+
+H = {"X-Hub-Client": "1"}
+A = "/api/v1/admin"
+OWNER = 5001
+_ids = itertools.count(1000)
+
+
+def _png() -> bytes:
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b""))
+
+
+class FakeLLM:
+    """Stands in for anthropic.Anthropic(): client.beta.messages.create(**kw) returns scripted responses."""
+
+    def __init__(self, script):
+        self.script, self.calls = list(script), []
+        self.beta = self.messages = self
+
+    def create(self, **kw):
+        self.calls.append(kw)
+        step = self.script.pop(0)
+        return step(kw) if callable(step) else step
+
+
+def use(name, args, i="t1"):
+    return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": i, "name": name, "input": args}]}
+
+
+def say(text):
+    return {"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}
+
+
+def pm(text=None, uid=OWNER, **extra):
+    return {"update_id": next(_ids), "message": {"message_id": 1, "from": {"id": uid}, "chat": {"id": uid, "type": "private"},
+                                                 **({"text": text} if text is not None else {}), **extra}}
+
+
+def press(aid, ok=True, uid=OWNER):
+    return telegram.handle_update({"update_id": next(_ids), "callback_query": {"id": "c", "from": {"id": uid}, "data": f"ai:{aid}:{'ok' if ok else 'no'}"}})["answer"]
+
+
+@pytest.fixture(scope="module")
+def admin():
+    with TestClient(app) as c:
+        c.post("/api/v1/auth/login", json={"email": config.ADMIN_EMAIL, "password": config.ADMIN_PASSWORD}, headers=H).raise_for_status()
+        config.TELEGRAM_OWNER_IDS.add(OWNER)
+        db.ex("UPDATE users SET telegram_user_id=? WHERE email=?", (OWNER, config.ADMIN_EMAIL))
+        yield c
+
+
+@pytest.fixture(autouse=True)
+def _no_llm():
+    ai_admin.CLIENT_FACTORY = None
+    yield
+    ai_admin.CLIENT_FACTORY = None
+
+
+def with_llm(script) -> FakeLLM:
+    fake = FakeLLM(script)
+    ai_admin.CLIENT_FACTORY = lambda: fake
+    return fake
+
+
+@pytest.fixture(scope="module")
+def setup(admin):
+    pasta = next(m for m in TestClient(app).get("/api/v1/models?provider=own").json()["items"] if m["external_id"] == "pasta-maker")
+    col = lambda name, hexv: admin.post(f"{A}/material-receipts", json={"material_code": "PLA", "manufacturer": "TG", "color_name": name,  # noqa: E731
+                                                                        "hex": hexv, "spool_count": 1, "net_weight_g": "1000"}, headers=H).json()["color"]
+    green, red, blue = col("TG зелений", "#22aa44"), col("TG червоний", "#cc2222"), col("TG синій", "#2244cc")
+    admin.put(f"{A}/models/{pasta['id']}/palette", json={"entries": [{"color_id": green["id"]}, {"color_id": red["id"]}]}, headers=H).raise_for_status()
+    d = admin.post(f"{A}/drops", json={"title": "Телеграм-партія", "order_deadline": (date.today() + timedelta(days=5)).isoformat()}, headers=H).json()
+    admin.post(f"{A}/drops/{d['id']}/items", json={"model_id": pasta["id"], "colors_from": "palette"}, headers=H).raise_for_status()
+    admin.patch(f"{A}/drops/{d['id']}", json={"status": "PUBLISHED"}, headers=H).raise_for_status()
+    return {"pasta": pasta, "green": green, "red": red, "blue": blue, "drop": d}
+
+
+def _plan(admin, did):
+    v = admin.get(f"{A}/drops/{did}").json()
+    return {c["name"]: c for it in v["items"] for c in it["colors"]}
+
+
+# ───────────── 42: rights are checked ─────────────
+def test_42_only_linked_whitelisted_owner(admin):
+    r = telegram.handle_update(pm("/drops", uid=9999))
+    assert "лише власнику" in r["answer"]
+    assert "9999" in telegram.handle_update(pm("/whoami", uid=9999))["answer"]               # anyone may learn their own ID
+    config.TELEGRAM_OWNER_IDS.add(5002)                                                      # whitelisted, not linked → nobody
+    assert "лише власнику" in telegram.handle_update(pm("/drops", uid=5002))["answer"]
+    db.ex("UPDATE users SET telegram_user_id=5003 WHERE role='customer' AND id=(SELECT MIN(id) FROM users WHERE role='customer')")
+    config.TELEGRAM_OWNER_IDS.add(5003)                                                      # linked to a customer → nobody
+    assert "лише власнику" in telegram.handle_update(pm("/drops", uid=5003))["answer"]
+    assert "лише власнику" not in telegram.handle_update(pm("/drops"))["answer"]
+
+
+def test_duplicate_update_processed_once(admin):
+    u = pm("/help")
+    assert "PrinterOk" in telegram.handle_update(u)["answer"]
+    assert telegram.handle_update(u)["answer"] == "duplicate"
+
+
+def test_webhook_needs_secret(admin):
+    assert TestClient(app).post("/api/v1/telegram/webhook", json=pm("/help")).status_code == 403
+
+
+# ───────────── 44: without AI the bot says so, and does nothing ─────────────
+def test_44_without_ai_no_fake_answers(admin):
+    before = db.q1("SELECT COUNT(*) c FROM ai_actions")["c"]
+    r = telegram.handle_update(pm("Заплануй 20 червоних драконів"))
+    assert "не підключено" in r["answer"] and "ANTHROPIC_API_KEY" in r["answer"]
+    assert db.q1("SELECT COUNT(*) c FROM ai_actions")["c"] == before
+    assert "AI: не підключено" in telegram.handle_update(pm("/help"))["answer"]
+    assert "Голосові" in telegram.handle_update(pm(voice={"file_id": "v"}))["answer"]
+    assert "Excel" in telegram.handle_update(pm(document={"file_id": "d", "mime_type": "application/vnd.ms-excel"}))["answer"]
+
+
+def test_model_link_works_without_ai_with_confirmation(admin):
+    r = telegram.handle_update(pm("https://makerworld.com/en/models/424242-tiny-octopus"))
+    msg = r["messages"][0]
+    assert "Додати модель" in msg["text"] and msg["buttons"][0][0][1].endswith(":ok")
+    aid = int(msg["buttons"][0][0][1].split(":")[1])
+    assert not db.q1("SELECT 1 FROM external_models WHERE external_id='424242'")                # nothing before the button
+    assert "Немає прав" in press(aid, uid=9999)
+    assert press(aid).startswith("✅")
+    m = db.q1("SELECT * FROM external_models WHERE external_id='424242'")
+    assert m and m["is_published"] == 0
+    assert db.q1("SELECT source FROM audit_log WHERE action='model.import' ORDER BY id DESC LIMIT 1")["source"] == "telegram"
+    assert "виконано" in press(aid)                                                           # pressing again does nothing
+    assert db.q1("SELECT COUNT(*) c FROM external_models WHERE external_id='424242'")["c"] == 1
+    assert any(x["id"] == m["id"] for x in admin.get(f"{A}/models?q=octopus").json()["items"])        # admin panel sees it
+
+
+# ───────────── 41 + 43: AI → shared services → site ─────────────
+def test_41_43_plan_red_dragons_via_ai(admin, setup):
+    s = setup
+    fake = with_llm([use("find_models", {"query": "pasta"}),
+                     use("drop_plan_color", {"model_id": s["pasta"]["id"], "color_id": s["red"]["id"], "stock_qty": 20}, "t2"),
+                     say("Підготував: 20 червоних у поточній партії — підтвердіть.")])
+    r = telegram.handle_update(pm("Заплануй 20 червоних"))
+    texts = [m["text"] for m in r["messages"]]
+    assert "Підготував" in texts[0] and "Склад: 0 → 20" in texts[1]
+    found = fake.calls[1]["messages"][-1]["content"][0]
+    assert found["type"] == "tool_result" and s["pasta"]["title"].split()[0] in found["content"]       # read tool ran for real
+    assert fake.calls[0]["tools"] and all("input_schema" in t for t in fake.calls[0]["tools"])
+    did = s["drop"]["id"]
+    assert _plan(admin, did)["TG червоний"]["stock_qty"] == 0                                 # not before confirmation
+    aid = int(r["messages"][1]["buttons"][0][0][1].split(":")[1])
+    assert press(aid).startswith("✅")
+    plan = _plan(admin, did)                                                                 # admin panel sees it (43)
+    assert plan["TG червоний"]["stock_qty"] == 20 and plan["TG червоний"]["total_print_qty"] == 20
+    assert db.q1("SELECT source FROM audit_log WHERE action='drop.item.colors' ORDER BY id DESC LIMIT 1")["source"] == "telegram"  # 41
+    press(aid)
+    assert _plan(admin, did)["TG червоний"]["stock_qty"] == 20                                # no double execution
+    pub = TestClient(app).get(f"/api/v1/drops/{s['drop']['number']}").json()                 # public site still consistent
+    assert "TG червоний" in {c["name"] for c in pub["items"][0]["colors"]}
+
+
+def test_cancel_and_expiry(admin, setup):
+    s = setup
+    mk = lambda: ai_admin.prepare(db.row(db.q1("SELECT * FROM users WHERE email=?", (config.ADMIN_EMAIL,))), OWNER, OWNER,  # noqa: E731
+                                  "drop_plan_color", {"model_id": s["pasta"]["id"], "color_id": s["green"]["id"], "reserve_qty": 99})
+    a = mk()
+    assert "скасовано" in press(a["id"], ok=False)
+    b = mk()
+    db.ex("UPDATE ai_actions SET created_at=? WHERE id=?", ("2000-01-01T00:00:00+00:00", b["id"]))
+    assert "прострочена" in press(b["id"])
+    assert _plan(admin, s["drop"]["id"])["TG зелений"]["reserve_qty"] == 0
+    c = mk()
+    config.TELEGRAM_OWNER_IDS.add(5004)
+    db.ex("UPDATE users SET telegram_user_id=5004 WHERE role='supplier'")
+    assert "Немає прав" in press(c["id"], uid=5004)                                          # a supplier can't confirm owner actions
+    assert "Скасовано непідтверджених дій: 1" in telegram.handle_update(pm("/cancel"))["answer"]
+
+
+def test_incompatible_or_unknown_rejected_before_confirmation(admin, setup):
+    s = setup
+    fake = with_llm([use("drop_plan_color", {"model_id": s["pasta"]["id"], "color_id": 999999, "stock_qty": 5}), say("Такого кольору немає.")])
+    before = db.q1("SELECT COUNT(*) c FROM ai_actions")["c"]
+    r = telegram.handle_update(pm("Заплануй 5 фіолетових"))
+    err = fake.calls[1]["messages"][-1]["content"][0]
+    assert err["is_error"] is True and "не знайдено" in err["content"]
+    assert db.q1("SELECT COUNT(*) c FROM ai_actions")["c"] == before and len(r["messages"]) == 1
+
+
+def test_photo_to_product_reaches_public_site(admin):
+    def create(kw):
+        content = kw["messages"][-1]["content"]
+        assert content[0]["type"] == "image" and content[0]["source"]["type"] == "base64"
+        url = re.search(r"/media/uploads/[0-9a-f]{32}\.png", content[-1]["text"]).group(0)
+        return use("create_product", {"title": "Дракончик TG", "retail_price_uah": 350, "wholesale_price_uah": 230, "wholesale_min_qty": 10,
+                                      "consignment_price_uah": 260, "stock_qty": 30, "publish": True, "images": [url]})
+    with_llm([create, say("Готую картку товару — підтвердіть.")])
+    out = ai_admin.handle_message(pm(caption="Додай цю іграшку. Роздріб 350, опт 230 від 10, реалізація 260. Є 30 штук",
+                                     photo=[{"file_id": "s", "width": 90}, {"file_id": "b", "width": 1280}])["message"],
+                                  download=lambda fid: (f"{fid}.png", _png()), album_wait=0)
+    prev = out[1]["text"]
+    assert "Роздріб: 350" in prev and "Опт: від 10 шт." in prev and "Реалізація: 260" in prev
+    assert "Залишок: 30 шт." in prev and "Фото: 1" in prev
+    aid = int(out[1]["buttons"][0][0][1].split(":")[1])
+    res = press(aid)
+    pid = int(re.search(r"Товар #(\d+)", res).group(1))
+    pub = TestClient(app).get(f"/api/v1/products/{pid}").json()
+    pub = pub.get("product", pub)
+    assert pub["price_kop"] == 35000 and pub["stock"] == 30 and pub["images"][0].startswith("/media/uploads/")
+    assert "consignment_price_kop" not in pub                                                 # internal prices never leak
+    adm = admin.get(f"{A}/products/{pid}").json()
+    assert adm["consignment_price_kop"] == 26000 and adm["wholesale"][0]["unit_price_kop"] == 23000
+    assert adm["movements"][0]["reason"] == "RECEIPT" and adm["movements"][0]["source"] == "telegram"
+    assert db.q1("SELECT used FROM tg_media ORDER BY id DESC LIMIT 1")["used"] == 1
+
+
+def test_receipt_never_invents_weight_and_new_colour_is_not_assigned(admin):
+    with_llm([use("register_material_receipt", {"material_code": "PLA", "manufacturer": "Esun", "color_name": "TG бірюзовий"}),
+              use("register_material_receipt", {"material_code": "PLA", "manufacturer": "Esun", "color_name": "TG бірюзовий", "spool_count": 3}, "t2"),
+              say("Надходження підготовлено.")])
+    r = telegram.handle_update(pm("Прийшли котушки Esun бірюзовий PLA, 3 штуки"))
+    prev = r["messages"][1]["text"]
+    assert "Вага котушки: невідомо" in prev and "Ціна котушки: невідомо" in prev and "НОВИЙ колір" in prev
+    assert press(int(r["messages"][1]["buttons"][0][0][1].split(":")[1])).startswith("✅")
+    c = db.q1("SELECT * FROM colors WHERE name='TG бірюзовий'")
+    assert db.q1("SELECT COUNT(*) n, SUM(net_weight_g IS NULL) unknown FROM spools WHERE color_id=?", (c["id"],))["unknown"] == 3
+    assert not db.q1("SELECT 1 FROM model_colors WHERE color_id=?", (c["id"],))              # not orderable anywhere yet
+    assert any(x["id"] == c["id"] for x in admin.get(f"{A}/color-library").json()["colors"])           # in the central library
+
+
+# ───────────── 43 (other direction): web admin changes are visible to the Telegram admin ─────────────
+def test_web_changes_visible_in_telegram(admin, setup):
+    s = setup
+    admin.put(f"{A}/models/{s['pasta']['id']}/palette", json={"entries": [{"color_id": s["blue"]["id"]}]}, headers=H).raise_for_status()
+    owner = ai_admin.owner_for(OWNER)
+    m = next(x for x in ai_admin.run_read(owner, "find_models", {"query": "pasta"})["models"] if x["id"] == s["pasta"]["id"])
+    assert [p["name"] for p in m["palette"] if p["active"]] == ["TG синій"]
+    assert "TG синій" in telegram.handle_update(pm("/colors TG"))["answer"]
+
+
+# ───────────── 41: no business writes outside the shared services ─────────────
+def test_41_ai_admin_has_no_direct_business_writes():
+    src = Path(ai_admin.__file__).read_text(encoding="utf-8")
+    writes = set(re.findall(r"(?:INSERT INTO|UPDATE)\s+(\w+)", src))
+    assert writes <= {"ai_actions", "ai_chat", "tg_media"}, writes
+
+
+def test_real_sdk_request_shape(admin, setup):
+    """The real `anthropic` client, with the network replaced by a mock transport: checks that our request parameters
+    are accepted by the SDK and serialised as the Messages API expects, and that typed response objects are parsed."""
+    anthropic = pytest.importorskip("anthropic")
+    import json as _json
+    httpx2 = pytest.importorskip("httpx2")
+    sent = []
+    replies = [
+        {"id": "m1", "type": "message", "role": "assistant", "model": config.AI_MODEL, "stop_reason": "tool_use", "stop_sequence": None,
+         "usage": {"input_tokens": 1, "output_tokens": 1},
+         "content": [{"type": "tool_use", "id": "tu1", "name": "get_drop", "input": {}}]},
+        {"id": "m2", "type": "message", "role": "assistant", "model": config.AI_MODEL, "stop_reason": "end_turn", "stop_sequence": None,
+         "usage": {"input_tokens": 1, "output_tokens": 1}, "content": [{"type": "text", "text": "У партії одна модель."}]},
+    ]
+
+    def handler(request):
+        sent.append({"url": str(request.url), "headers": dict(request.headers), "body": _json.loads(request.content)})
+        return httpx2.Response(200, json=replies[len(sent) - 1])
+
+    ai_admin.CLIENT_FACTORY = lambda: anthropic.Anthropic(api_key="test-key", max_retries=0,
+                                                          http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)))
+    r = telegram.handle_update(pm("Що в актуальній партії?"))
+    assert r["answer"] == "У партії одна модель."
+    body = sent[0]["body"]
+    assert sent[0]["url"].endswith("/v1/messages?beta=true") or "/v1/messages" in sent[0]["url"]
+    assert body["model"] == config.AI_MODEL and body["output_config"] == {"effort": config.AI_EFFORT} and body["fallbacks"] == "default"
+    assert "server-side-fallback-2026-07-01" in sent[0]["headers"].get("anthropic-beta", "")
+    assert {t["name"] for t in body["tools"]} == set(ai_admin.TOOLS)
+    tool_result = sent[1]["body"]["messages"][-1]["content"][0]
+    assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "tu1" and "Телеграм-партія" in tool_result["content"]
