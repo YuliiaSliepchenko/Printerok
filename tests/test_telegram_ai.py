@@ -377,3 +377,43 @@ def test_openrouter_prepares_product_for_confirmation(admin, monkeypatch):
     action = int(out[1]["buttons"][0][0][1].split(":")[1])
     assert press(action).startswith("✅")
     assert db.q1("SELECT price_kop, is_active FROM products WHERE title=?", ("OpenRouter draft",))["is_active"] == 0
+
+def menu_callback(data, uid=OWNER):
+    return telegram.handle_update({"update_id": next(_ids), "callback_query": {"id": "menu", "data": data,
+        "from": {"id": uid}, "message": {"chat": {"id": uid, "type": "private"}}}})
+
+
+def test_telegram_menu_photo_and_category(admin):
+    result = admin.post(f"{A}/products", json={"title": "Menu photo product", "category_slug": "other"}, headers=H)
+    result.raise_for_status()
+    pid = result.json()["id"]
+    sku = f"PO-{pid:06d}"
+    menu = telegram.handle_update(pm("/menu"))["messages"][0]["buttons"]
+    assert any(data == "tm:categories:0" for row in menu for _, data in row)
+    category = db.q1("SELECT rowid FROM categories WHERE slug='other'")["rowid"]
+    callback = f"tm:category:{category}:0"
+    assert sku in menu_callback(callback)["answer"]
+    assert menu_callback(callback, OWNER + 1)["messages"] == []
+
+    msg = pm(caption=f"/product_photo {sku}", photo=[{"file_id": "png", "width": 100}])["message"]
+    out = ai_admin.handle_message(msg, download=lambda _: ("photo.png", _png()), album_wait=0)
+    assert not admin.get(f"{A}/products/{pid}").json()["images"]
+    action = int(out[0]["buttons"][0][0][1].split(":")[1])
+    assert press(action).startswith("✅")
+    image, = admin.get(f"{A}/products/{pid}").json()["images"]
+    assert admin.get(image).content == _png()
+
+
+def test_telegram_menu_drop_color_requires_confirmation(admin):
+    model = admin.get(f"{A}/models").json()["items"][0]
+    drop = admin.post(f"{A}/drops", json={"title": "Telegram color menu"}, headers=H).json()
+    item = admin.post(f"{A}/drops/{drop['id']}/items", json={"model_id": model["id"], "colors_from": "none"}, headers=H).json()
+    color = next(c for c in admin.get(f"{A}/color-library").json()["colors"] if c["material_code"] == "PLA")
+    data = f"tm:pick:{drop['number']}:{model['id']}:{color['id']}"
+    choices = menu_callback(f"tm:colors:{drop['number']}:{model['id']}:0")["messages"][0]["buttons"]
+    assert any(value == data for row in choices for _, value in row)
+    preview = menu_callback(data)["messages"][0]
+    assert not drops.item_plan(item["id"])
+    action = int(preview["buttons"][0][0][1].split(":")[1])
+    assert press(action).startswith("✅")
+    assert drops.item_plan(item["id"])[0]["color_id"] == color["id"]

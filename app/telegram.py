@@ -203,12 +203,33 @@ def _ai_callback(cq: dict) -> dict:
     return {"answer": answer}
 
 
+def _menu_callback(cq: dict) -> dict:
+    message = cq.get("message") or {}
+    chat = message.get("chat") or {}
+    tg_id = (cq.get("from") or {}).get("id")
+    user = ai_admin.owner_for(tg_id) if chat.get("type") == "private" and chat.get("id") == tg_id else None
+    out = ai_admin.handle_menu(user, chat["id"], tg_id, cq["data"]) if user else None
+    answer = out["text"] if out else "⛔ Немає прав керувати магазином"
+    if config.telegram_bot_ready():
+        try:
+            _call("answerCallbackQuery", {"callback_query_id": cq["id"], **({} if out else {"text": answer})})
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            pass
+        if out:
+            send(chat["id"], answer, out.get("buttons"))
+    return {"answer": answer, "messages": [out] if out else []}
+
+
 def handle_update(update: dict, album_wait: float = 2.0) -> dict:
     """Webhook / polling handler. Returns {'answer': text} for logging/tests."""
     if not _first_time(update):
         return {"answer": "duplicate"}
-    if "callback_query" in update and str(update["callback_query"].get("data", "")).startswith("ai:"):
-        return _ai_callback(update["callback_query"])
+    cq = update.get("callback_query") or {}
+    data = str(cq.get("data", ""))
+    if data.startswith("ai:"):
+        return _ai_callback(cq)
+    if data.startswith("tm:"):
+        return _menu_callback(cq)
     msg = update.get("message") or {}
     if (msg.get("chat") or {}).get("type") == "private":
         return _private_message(msg, album_wait)

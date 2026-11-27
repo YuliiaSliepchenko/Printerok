@@ -337,6 +337,18 @@ def _update_product(user, a, run):
     return f"Товар {p['sku']} оновлено."
 
 
+@tool("add_product_photo", "Додати прикріплене фото до наявного товару. Використовуй URL фото власника.",
+      {"product_id": I, "image_url": S}, ("product_id", "image_url"), write=True)
+def _add_product_photo(user, a, run):
+    with db.tx():
+        p = _product(a["product_id"])
+        images = catalog.validate_images([*p["images"], a["image_url"]])
+        if not run:
+            return f"📷 Додати фото до «{p['title']}» ({p['sku']})"
+        catalog.update_product(p["id"], user["id"], {"images": images}, source="telegram")
+    return f"Фото додано до товару {p['sku']}."
+
+
 @tool("set_product_trade_prices", "Ціна під реалізацію та оптові ціни товару від N шт.",
       {"product_id": I, "consignment_price_uah": N, "wholesale": TIERS}, ("product_id",), write=True)
 def _product_trade(user, a, run):
@@ -769,18 +781,120 @@ HELP = """<b>PrinterOk · керування магазином</b>
 Товари:
 • /products [назва або артикул]
 • /product_add Назва [| ціна в грн] — створити чернетку, можна надіслати як підпис до фото
+• /product_photo Артикул — підпис до фото для наявного товару
 • /product_edit Артикул поле значення — поля: назва, опис, ціна, категорія (slug), публікація (так/ні)
 
-Команди: /drops — партії · /drop N — склад партії · /requests — заявки · /colors [пошук] — кольори й залишки · /cancel — скасувати непідтверджені дії · /whoami — ваш Telegram ID"""
+Команди: /menu — кнопки · /categories — категорії · /drop_colors — додати колір у поточну партію · /drops — партії · /drop N — склад партії · /requests — заявки · /colors [пошук] — кольори й залишки · /cancel — скасувати непідтверджені дії · /whoami — ваш Telegram ID"""
 
 _URL = re.compile(r"https?://\S+")
+
+
+MENU_BUTTONS = [
+    [("📦 Товари", "tm:products"), ("🗂 Категорії", "tm:categories:0")],
+    [("🎨 Колір в Актуальне", "tm:drop"), ("📋 Заявки", "tm:requests")],
+    [("➕ Новий товар", "tm:add"), ("📷 Додати фото", "tm:photo")],
+    [("✏️ Редагувати товар", "tm:edit"), ("ℹ️ Допомога", "tm:help")],
+]
+
+
+def _product_lines(products):
+    return "\n".join(f"<code>{p['sku']}</code> {_esc(p['title'][:90])}" for p in products) or "Товарів не знайдено."
+
+
+def _menu_choices(rows, prefix, page=0):
+    size = 12
+    if page < 0 or page * size >= len(rows):
+        page = 0
+    buttons = [[(label[:60], data)] for label, data in rows[page * size:(page + 1) * size]]
+    nav = []
+    if page:
+        nav.append(("← Назад", f"{prefix}:{page - 1}"))
+    if (page + 1) * size < len(rows):
+        nav.append(("Далі →", f"{prefix}:{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    return buttons + [[("⌂ Меню", "tm:menu")]]
+
+
+def handle_menu(user, chat_id, tg_id, data):
+    _, command, *args = data.split(":")
+    try:
+        if command == "menu":
+            return {"text": "<b>PrinterOk · керування магазином</b>", "buttons": MENU_BUTTONS}
+        if command == "help":
+            return {"text": HELP + f"\n\nAI: {llm_status()}", "buttons": MENU_BUTTONS}
+        if command == "products":
+            return {"text": _product_lines(_find_products(user, {})["products"]), "buttons": MENU_BUTTONS}
+        if command == "requests":
+            return {"text": _fmt_requests(user)[:3800], "buttons": MENU_BUTTONS}
+        if command == "add":
+            return {"text": "Надішліть <code>/product_add Назва | 150</code>. Можна вказати цю команду в підписі до фото."}
+        if command == "photo":
+            return {"text": "Надішліть фото з підписом <code>/product_photo PO-000001</code>. Підставте артикул свого товару."}
+        if command == "edit":
+            return {"text": "Наприклад, <code>/product_edit PO-000001 ціна 150</code>. Команди та поля — /help."}
+        if command == "categories":
+            rows = [(c["name"], f"tm:category:{c['rowid']}:0") for c in db.q("SELECT rowid, name FROM categories ORDER BY sort, name")]
+            return {"text": "Оберіть категорію каталогу.", "buttons": _menu_choices(rows, "tm:categories", int(args[0]))}
+        if command == "category":
+            cid, page = map(int, args)
+            category = db.q1("SELECT slug, name FROM categories WHERE rowid=?", (cid,))
+            if not category or page < 0:
+                raise AIError("Категорію не знайдено")
+            products = db.q("SELECT sku, title FROM products WHERE category_slug=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 13 OFFSET ?",
+                            (category["slug"], page * 12))
+            buttons = [[("Усі категорії", "tm:categories:0")]]
+            nav = []
+            if page:
+                nav.append(("← Назад", f"tm:category:{cid}:{page - 1}"))
+            if len(products) > 12:
+                nav.append(("Далі →", f"tm:category:{cid}:{page + 1}"))
+            if nav:
+                buttons.insert(0, nav)
+            return {"text": f"<b>{_esc(category['name'])}</b>\nКод: <code>{_esc(category['slug'])}</code>\n\n{_product_lines(products[:12])}", "buttons": buttons}
+        if command == "drop":
+            d = _drop(None)
+            return handle_menu(user, chat_id, tg_id, f"tm:models:{d['number']}:0")
+        if command == "models":
+            number, page = map(int, args)
+            d = _drop(number)
+            rows = [(r["title"], f"tm:colors:{number}:{r['model_id']}:0") for r in db.q(
+                "SELECT i.model_id, m.title FROM drop_items i JOIN external_models m ON m.id=i.model_id WHERE i.drop_id=? ORDER BY i.sort, i.id", (d["id"],))]
+            return {"text": f"<b>{drops.label(d)} · {_esc(d['title'])}</b>\n" + ("Оберіть модель." if rows else "Спершу додайте модель до партії в адмінці."),
+                    "buttons": _menu_choices(rows, f"tm:models:{number}", page)}
+        if command == "colors":
+            number, model_id, page = map(int, args)
+            item = _drop_item(_drop(number), model_id)
+            active = {c["color_id"] for c in drops.item_plan(item["id"]) if c["is_active"]}
+            material = materials.model_material(model_id)
+            rows = [(f"{c['name']} · {c['material_code']}", f"tm:pick:{number}:{model_id}:{c['id']}")
+                    for c in materials.library(include_inactive=False) if c["id"] not in active and materials.compatible(c["material_code"], material)]
+            buttons = _menu_choices(rows, f"tm:colors:{number}:{model_id}", page)
+            buttons.insert(-1, [("← До моделей", f"tm:models:{number}:0")])
+            return {"text": (f"Оберіть колір для «{_esc(item['title'])}»." if rows else "Немає інших сумісних кольорів у бібліотеці."), "buttons": buttons}
+        if command == "pick":
+            number, model_id, color_id = map(int, args)
+            if not _color(color_id)["is_active"]:
+                raise AIError("Цей колір вимкнено в бібліотеці")
+            action = prepare(user, chat_id, tg_id, "drop_plan_color", {"drop_number": number, "model_id": model_id, "color_id": color_id})
+            return {"text": _esc(action["preview"]), "buttons": action_buttons(action["id"])}
+    except (ValueError, TypeError, IndexError) as exc:
+        return {"text": f"⚠️ {_esc(exc) if isinstance(exc, AIError) else 'Некоректна команда меню'}", "buttons": MENU_BUTTONS}
+    return {"text": "Невідома команда меню.", "buttons": MENU_BUTTONS}
 
 
 def _product_command(user, chat_id, tg_id, cmd, rest, image_url):
     if cmd == "/products":
         products = _find_products(user, {"query": rest.strip()})["products"]
-        return {"text": "\n".join(f"<code>{p['sku']}</code> {_esc(p['title'][:120])}" for p in products)
-                or "Товарів не знайдено."}
+        return {"text": _product_lines(products)}
+    if cmd == "/product_photo":
+        if not image_url:
+            raise AIError("Надішліть фото з підписом /product_photo Артикул")
+        product = db.q1("SELECT id FROM products WHERE sku=? AND deleted_at IS NULL", (rest.strip().upper(),))
+        if not product:
+            raise AIError("Товар із цим артикулом не знайдено")
+        action = prepare(user, chat_id, tg_id, "add_product_photo", {"product_id": product["id"], "image_url": image_url})
+        return {"text": _esc(action["preview"]), "buttons": action_buttons(action["id"])}
     if cmd == "/product_add":
         title, separator, price = rest.partition("|")
         args = {"title": title.strip()}
@@ -918,14 +1032,18 @@ def handle_message(msg: dict, *, download=None, album_wait: float = 2.0) -> list
 
     cmd, _, rest = text.partition(" ")
     cmd = cmd.split("@")[0]
-    if cmd in ("/start", "/help"):
-        return [{"text": HELP + f"\n\nAI: {llm_status()}"}]
-    if cmd in ("product_add", "product_edit"):
+    menu = {"/start": "menu", "/menu": "menu", "/help": "help", "/categories": "categories:0", "/drop_colors": "drop"}
+    if cmd in menu:
+        return [handle_menu(user, chat_id, tg_id, "tm:" + menu[cmd])]
+    if cmd in ("product_add", "product_edit", "product_photo"):
         cmd = "/" + cmd
-    if cmd in ("/products", "/product_add", "/product_edit"):
+    if cmd in ("/products", "/product_add", "/product_edit", "/product_photo"):
         try:
-            return [_product_command(user, chat_id, tg_id, cmd, rest, image_url)]
-        except AIError as exc:
+            result = _product_command(user, chat_id, tg_id, cmd, rest, image_url)
+            if image_url and cmd in ("/product_add", "/product_photo"):
+                db.ex("UPDATE tg_media SET used=1 WHERE chat_id=? AND url=?", (chat_id, image_url))
+            return [result]
+        except (AIError, catalog.CatalogError) as exc:
             return [{"text": f"⚠️ {_esc(exc)}"}]
     if cmd == "/drops":
         return [{"text": _fmt_drops(user)}]
