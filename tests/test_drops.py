@@ -186,3 +186,15 @@ def test_service_plan_color_for_telegram(admin, setup):
     row = drops.plan_color(None, iid, s["red"]["id"], stock_qty=20, source="telegram")
     assert row["stock_qty"] == 20 and row["total_print_qty"] == 20
     assert db.q1("SELECT source FROM audit_log WHERE action='drop.item.colors' ORDER BY id DESC LIMIT 1")["source"] == "telegram"
+
+def test_add_model_with_selected_library_colors(admin, setup):
+    did = admin.post(f"{A}/drops", json={"title": "Ручний вибір кольорів"}, headers=H).json()["id"]
+    url = f"{A}/drops/{did}/items"
+    fields = {"model_id": setup["pasta"]["id"], "colors_from": "manual"}
+    for ids in ([], [999999]):
+        assert admin.post(url, json={**fields, "color_ids": ids}, headers=H).status_code == 400
+        assert not admin.get(f"{A}/drops/{did}").json()["items"]
+    blue = setup["blue"]["id"]
+    admin.post(url, json={**fields, "color_ids": [blue]}, headers=H).raise_for_status()
+    item, = admin.get(f"{A}/drops/{did}").json()["items"]
+    assert [color["color_id"] for color in item["colors"]] == [blue]

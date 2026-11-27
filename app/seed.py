@@ -2,7 +2,7 @@
 No external-platform models are seeded: nothing is presented as fetched from a third-party API."""
 from __future__ import annotations
 
-from . import config, db, pricing_service, providers
+from . import config, db, materials, pricing_service, providers
 from .pricing import DEFAULT_SETTINGS
 from .security import hash_password
 
@@ -89,6 +89,30 @@ def _photos() -> list[str]:
     return sorted(p.name for p in config.PRODUCT_PHOTOS_DIR.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"))
 
 
+BASIC_PLA_COLORS = (
+    ("Червоний", "#e53935"),
+    ("Помаранчевий", "#fb8c00"),
+    ("Жовтий", "#fdd835"),
+    ("Зелений", "#43a047"),
+    ("Блакитний", "#29b6f6"),
+    ("Синій", "#1e40af"),
+    ("Фіолетовий", "#8e24aa"),
+    ("Чорний", "#171717"),
+    ("Білий", "#ffffff"),
+)
+
+
+def seed_basic_colors() -> int:
+    """Initialize an empty library with PLA choices for made-to-order printing."""
+    with db.tx():
+        if db.q1("SELECT 1 FROM colors") or "PLA" not in materials.material_codes():
+            return 0
+        for name, hex_code in BASIC_PLA_COLORS:
+            materials.create_color(None, {"name": name, "material_code": "PLA", "hex": hex_code,
+                                          "allow_without_stock": True}, source="cli")
+    return len(BASIC_PLA_COLORS)
+
+
 def seed() -> None:
     providers.sync_registry()
     now = db.now()
@@ -120,6 +144,7 @@ def seed() -> None:
         if not db.q1("SELECT 1 FROM wholesale_tiers WHERE scope='GLOBAL'"):
             for q, pct in ((10, "5"), (50, "10"), (200, "15")):
                 db.ex("INSERT INTO wholesale_tiers(scope, min_qty, discount_pct, is_current, created_at) VALUES ('GLOBAL',?,?,1,?)", (q, pct, now))
+    seed_basic_colors()
     if not db.q1("SELECT 1 FROM pricing_rule_versions"):
         pricing_service.save_settings(DEFAULT_SETTINGS, None, "Початкові демо-налаштування")
 

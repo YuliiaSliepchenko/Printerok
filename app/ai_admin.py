@@ -9,7 +9,7 @@ How it works
 - Writes are never executed straight from the model's output. A write tool validates its arguments, builds a preview from
   the real database state and stores a PENDING row in `ai_actions`; it runs only when the owner presses «✅ Підтвердити»
   (same Telegram user, within ACTION_TTL_MIN, exactly once).
-- Language model (Claude, optional): turns free text / photos into tool calls. Without ANTHROPIC_API_KEY the bot still works
+- Language model (OpenRouter or Claude, optional): turns free text / photos into tool calls. Without a provider key the bot still works
   with commands (/drops, /requests, /colors …) and model links, and says plainly that AI is not connected.
 """
 from __future__ import annotations
@@ -18,6 +18,7 @@ import base64
 import json
 import re
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from . import catalog, config, db, drops, materials, providers, requests_service as rs, tools
@@ -110,7 +111,7 @@ def _color(cid) -> dict:
 
 
 def _product(pid) -> dict:
-    p = db.row(db.q1("SELECT * FROM products WHERE id=?", (_int(pid, "product_id"),)))
+    p = db.row(db.q1("SELECT * FROM products WHERE id=? AND deleted_at IS NULL", (_int(pid, "product_id"),)))
     if not p:
         raise AIError(f"Товар #{pid} не знайдено")
     return p
@@ -198,11 +199,11 @@ def _find_colors(user, a):
     return {"colors": out}
 
 
-@tool("find_products", "Знайти готові товари каталогу за назвою. Порожній запит — останні товари.", {"query": S})
+@tool("find_products", "Знайти готові товари каталогу за назвою або артикулом. Порожній запит — останні товари.", {"query": S})
 def _find_products(user, a):
-    rows = db.rows(db.q("SELECT id, title, category_slug, price_kop, stock, is_active FROM products ORDER BY id DESC"))
-    hits = _search(rows, a.get("query", ""), lambda r: (r["title"],))[:20]
-    return {"products": [{"product_id": p["id"], "title": p["title"], "category": p["category_slug"], "retail_uah": (p["price_kop"] or 0) / 100 or None,
+    rows = db.rows(db.q("SELECT id, sku, title, category_slug, price_kop, stock, is_active FROM products WHERE deleted_at IS NULL ORDER BY id DESC"))
+    hits = _search(rows, a.get("query", ""), lambda r: (r["title"], r["sku"]))[:20]
+    return {"products": [{"product_id": p["id"], "sku": p["sku"], "title": p["title"], "category": p["category_slug"], "retail_uah": (p["price_kop"] or 0) / 100 or None,
                           "stock": p["stock"], "published": bool(p["is_active"])} for p in hits]}
 
 
@@ -304,7 +305,8 @@ def _create_product(user, a, run):
                                              wholesale=[{"min_qty": wmin, "unit_price_kop": whole}] if whole else None, source="telegram")
         if qty:
             catalog.adjust_stock(pid, user["id"], delta=qty, reason="RECEIPT", note="Telegram AI Admin", source="telegram")
-    return f"Товар #{pid} «{title}» створено. Адмінка: {config.PUBLIC_BASE_URL}/admin/products/{pid}"
+    sku = _product(pid)["sku"]
+    return f"Товар #{pid} «{title}» створено. Артикул: {sku}. Адмінка: {config.PUBLIC_BASE_URL}/admin/products/{pid}"
 
 
 @tool("update_product", "Змінити товар: назву, опис, категорію, роздрібну ціну, публікацію.",
@@ -317,6 +319,8 @@ def _update_product(user, a, run):
     if a.get("description") is not None:
         f["description"] = a["description"]; lines.append("Опис: оновити")
     if a.get("category_slug"):
+        if not db.q1("SELECT 1 FROM categories WHERE slug=?", (a["category_slug"],)):
+            raise AIError("Невідома категорія")
         f["category_slug"] = a["category_slug"]; lines.append(f"Категорія: {p['category_slug']} → {a['category_slug']}")
     if a.get("retail_price_uah") is not None:
         f["price_kop"] = _kop(a["retail_price_uah"], "Роздрібна ціна"); lines.append(f"Роздріб: {_uah(p['price_kop'])} → {_uah(f['price_kop'])}")
@@ -325,12 +329,12 @@ def _update_product(user, a, run):
     if not f:
         raise AIError("Немає що змінювати")
     if not run:
-        return f"✏️ Товар #{p['id']} «{p['title']}»\n" + "\n".join(lines)
+        return f"✏️ Товар {p['sku']} «{p['title']}»\n" + "\n".join(lines)
     try:
         catalog.update_product(p["id"], user["id"], f, source="telegram")
     except catalog.CatalogError as exc:
         raise AIError(str(exc)) from exc
-    return f"Товар #{p['id']} оновлено."
+    return f"Товар {p['sku']} оновлено."
 
 
 @tool("set_product_trade_prices", "Ціна під реалізацію та оптові ціни товару від N шт.",
@@ -762,9 +766,48 @@ HELP = """<b>PrinterOk · керування магазином</b>
 • посилання на модель MakerWorld / Printables
 Кожна зміна виконується лише після кнопки «✅ Підтвердити».
 
+Товари:
+• /products [назва або артикул]
+• /product_add Назва [| ціна в грн] — створити чернетку, можна надіслати як підпис до фото
+• /product_edit Артикул поле значення — поля: назва, опис, ціна, категорія (slug), публікація (так/ні)
+
 Команди: /drops — партії · /drop N — склад партії · /requests — заявки · /colors [пошук] — кольори й залишки · /cancel — скасувати непідтверджені дії · /whoami — ваш Telegram ID"""
 
 _URL = re.compile(r"https?://\S+")
+
+
+def _product_command(user, chat_id, tg_id, cmd, rest, image_url):
+    if cmd == "/products":
+        products = _find_products(user, {"query": rest.strip()})["products"]
+        return {"text": "\n".join(f"<code>{p['sku']}</code> {_esc(p['title'][:120])}" for p in products)
+                or "Товарів не знайдено."}
+    if cmd == "/product_add":
+        title, separator, price = rest.partition("|")
+        args = {"title": title.strip()}
+        if separator:
+            args["retail_price_uah"] = price.strip().replace(",", ".")
+        if image_url:
+            args["images"] = [image_url]
+        action = prepare(user, chat_id, tg_id, "create_product", args)
+    else:
+        parts = rest.split(maxsplit=2)
+        fields = {"назва": "title", "опис": "description", "ціна": "retail_price_uah",
+                  "категорія": "category_slug", "публікація": "publish"}
+        if len(parts) != 3 or parts[1].casefold() not in fields:
+            raise AIError("Формат: /product_edit Артикул поле значення. Поля — /help.")
+        sku, label, value = parts
+        product = db.q1("SELECT id FROM products WHERE sku=? AND deleted_at IS NULL", (sku.upper(),))
+        if not product:
+            raise AIError("Товар із цим артикулом не знайдено")
+        field = fields[label.casefold()]
+        if field == "publish":
+            if value.casefold() not in ("так", "ні"):
+                raise AIError("Для публікації вкажіть «так» або «ні»")
+            value = value.casefold() == "так"
+        elif field == "retail_price_uah":
+            value = value.replace(",", ".")
+        action = prepare(user, chat_id, tg_id, "update_product", {"product_id": product["id"], field: value})
+    return {"text": _esc(action["preview"]), "buttons": action_buttons(action["id"])}
 
 
 def _fmt_drops(user) -> str:
@@ -803,7 +846,7 @@ def _esc(s) -> str:
 
 
 def llm_ready() -> bool:
-    if CLIENT_FACTORY is not None:
+    if CLIENT_FACTORY is not None or config.OPENROUTER_API_KEY:
         return True
     if not config.ANTHROPIC_API_KEY:
         return False
@@ -814,11 +857,17 @@ def llm_ready() -> bool:
     return True
 
 
+def llm_model() -> str:
+    if config.OPENROUTER_API_KEY and CLIENT_FACTORY is None:
+        return config.OPENROUTER_MODEL
+    return config.AI_MODEL
+
+
 def llm_status() -> str:
     if llm_ready():
-        return f"підключено ({config.AI_MODEL})"
+        return f"підключено ({llm_model()})"
     if not config.ANTHROPIC_API_KEY:
-        return "не підключено: немає ANTHROPIC_API_KEY"
+        return "не підключено: додайте OPENROUTER_API_KEY або ANTHROPIC_API_KEY"
     return "не підключено: не встановлено пакет anthropic (pip install -r requirements.txt)"
 
 
@@ -852,15 +901,16 @@ def handle_message(msg: dict, *, download=None, album_wait: float = 2.0) -> list
     elif doc:
         return [{"text": "📄 Документи й Excel поки не обробляються (модуль імпорту ще не реалізовано). Надішліть дані текстом або фото."}]
 
+    image_url = None
     if photo_id:
         if download is None:
             return [{"text": "Не вдалося отримати фото: бот не налаштований (немає TELEGRAM_BOT_TOKEN)."}]
         try:
             name, data = download(photo_id)
-            url = catalog.save_image(name, data)
+            image_url = catalog.save_image(name, data)
         except Exception as exc:  # noqa: BLE001 — network / validation; report, never crash the webhook
             return [{"text": f"⚠️ Фото не збережено: {_esc(exc)}"}]
-        db.ex("INSERT INTO tg_media(chat_id, media_group_id, url, created_at) VALUES (?,?,?,?)", (chat_id, msg.get("media_group_id"), url, db.now()))
+        db.ex("INSERT INTO tg_media(chat_id, media_group_id, url, created_at) VALUES (?,?,?,?)", (chat_id, msg.get("media_group_id"), image_url, db.now()))
         if not text:
             return [] if msg.get("media_group_id") else [{"text": "📷 Фото збережено. Напишіть, що з ним зробити — наприклад «додай цей товар, роздріб 350 грн» або «прийшло 5 таких котушок»."}]
         if msg.get("media_group_id") and album_wait:
@@ -870,6 +920,13 @@ def handle_message(msg: dict, *, download=None, album_wait: float = 2.0) -> list
     cmd = cmd.split("@")[0]
     if cmd in ("/start", "/help"):
         return [{"text": HELP + f"\n\nAI: {llm_status()}"}]
+    if cmd in ("product_add", "product_edit"):
+        cmd = "/" + cmd
+    if cmd in ("/products", "/product_add", "/product_edit"):
+        try:
+            return [_product_command(user, chat_id, tg_id, cmd, rest, image_url)]
+        except AIError as exc:
+            return [{"text": f"⚠️ {_esc(exc)}"}]
     if cmd == "/drops":
         return [{"text": _fmt_drops(user)}]
     if cmd == "/drop":
@@ -933,6 +990,21 @@ def _client():
     return anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY, timeout=120.0)
 
 
+def _openrouter_message(messages: list[dict]) -> dict:
+    request = urllib.request.Request(
+        "https://openrouter.ai/api/v1/messages",
+        data=json.dumps({"model": config.OPENROUTER_MODEL, "max_tokens": 4096,
+                         "system": SYSTEM, "tools": tool_specs(), "messages": messages}).encode(),
+        headers={"Authorization": f"Bearer {config.OPENROUTER_API_KEY}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=90) as response:
+        message = json.load(response)
+    if not isinstance(message, dict) or message.get("type") != "message":
+        raise AIError("OpenRouter не повернув повідомлення")
+    return message
+
+
 def _history(chat_id) -> list[dict]:
     since = (datetime.now(timezone.utc) - timedelta(hours=12)).replace(microsecond=0).isoformat()
     rows = db.q("SELECT role, text FROM ai_chat WHERE chat_id=? AND created_at>=? ORDER BY id DESC LIMIT ?", (chat_id, since, HISTORY_TURNS * 2))
@@ -963,14 +1035,18 @@ def converse(user: dict, chat_id, tg_id, text: str, media: list[dict]) -> list[d
     content.append({"type": "text", "text": f"[Сьогодні {datetime.now().date().isoformat()}]\n{text or '(без тексту)'}{note}"})
     messages = _history(chat_id) + [{"role": "user", "content": content}]
     actions: list[dict] = []
-    client = _client()
     final = ""
     try:
+        use_openrouter = bool(config.OPENROUTER_API_KEY) and CLIENT_FACTORY is None
+        client = None if use_openrouter else _client()
         for _ in range(MAX_LLM_STEPS):
-            resp = client.beta.messages.create(
-                model=config.AI_MODEL, max_tokens=16000, system=SYSTEM, tools=tool_specs(), messages=messages,
-                output_config={"effort": config.AI_EFFORT}, cache_control={"type": "ephemeral"},
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default")
+            if use_openrouter:
+                resp = _openrouter_message(messages)
+            else:
+                resp = client.beta.messages.create(
+                    model=config.AI_MODEL, max_tokens=16000, system=SYSTEM, tools=tool_specs(), messages=messages,
+                    output_config={"effort": config.AI_EFFORT}, cache_control={"type": "ephemeral"},
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default")
             stop = _block_get(resp, "stop_reason")
             blocks = _block_get(resp, "content") or []
             if stop == "refusal":

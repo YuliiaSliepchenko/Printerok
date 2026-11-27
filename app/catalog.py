@@ -17,7 +17,7 @@ STOCK_REASONS = {"RECEIPT": "Надходження", "SALE": "Продаж", "R
 IMAGE_EXT = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "webp": "webp"}
 # Image references a product may hold: original photos, admin uploads, or an https URL.
 _IMG_OK = re.compile(r"^(/media/products/[\w.\-]+|/media/uploads/[0-9a-f]{32}\.(jpg|jpeg|png|webp)|https://[^\s\"'<>]+)$")
-PUBLIC_PRODUCT_FIELDS = ("id", "title", "description", "category_slug", "price_kop", "stock", "images", "is_active", "updated_at")
+PUBLIC_PRODUCT_FIELDS = ("id", "sku", "title", "description", "category_slug", "price_kop", "stock", "images", "is_active", "updated_at")
 
 
 class CatalogError(ValueError):
@@ -25,7 +25,7 @@ class CatalogError(ValueError):
 
 
 def _product(pid: int) -> dict:
-    p = db.row(db.q1("SELECT * FROM products WHERE id=?", (pid,)))
+    p = db.row(db.q1("SELECT * FROM products WHERE id=? AND deleted_at IS NULL", (pid,)))
     if not p:
         raise CatalogError("Товар не знайдено")
     return p
@@ -81,7 +81,6 @@ def create_product(user_id: int | None, *, title: str, category_slug: str | None
 
 def update_product(pid: int, user_id: int | None, fields: dict, source="web") -> dict:
     """fields: title, description, category_slug, price_kop (None = on request), is_active, images (ordered; first = main)."""
-    _product(pid)
     sets, params = [], []
     if "title" in fields:
         if not (fields["title"] or "").strip():
@@ -103,18 +102,28 @@ def update_product(pid: int, user_id: int | None, fields: dict, source="web") ->
     if "images" in fields:
         sets.append("images_json=?"); params.append(db.j(validate_images(fields["images"] or [])))
     with db.tx():
+        _product(pid)
         if sets:
             db.ex(f"UPDATE products SET {', '.join(sets)}, updated_at=? WHERE id=?", params + [db.now(), pid])
         db.audit(user_id, "product.update", "products", pid, {k: v for k, v in fields.items() if k != "description"}, source)
-    return admin_product(pid)
+        return admin_product(pid)
+
+
+def delete_product(pid: int, user_id: int | None, source="web") -> None:
+    """Remove a product from the catalog while retaining its references and history."""
+    with db.tx():
+        product = _product(pid)
+        now = db.now()
+        db.ex("UPDATE products SET deleted_at=?, updated_at=?, is_active=0 WHERE id=?", (now, now, pid))
+        db.audit(user_id, "product.delete", "products", pid, {"sku": product["sku"], "title": product["title"]}, source)
 
 
 def set_product_trade_prices(pid: int, user_id: int | None, *, consignment_kop=None, clear_consignment=False,
                              wholesale: list[dict] | None = None, source="web") -> None:
     """Consignment price (partner shops) + explicit wholesale tiers [{'min_qty', 'unit_price_kop'}].
     Uses the same override / tier tables the Pricing Engine reads, so estimates pick the prices up immediately."""
-    _product(pid)
     with db.tx():
+        _product(pid)
         if consignment_kop is not None or clear_consignment:
             prev = product_override(pid)
             if consignment_kop is not None and int(consignment_kop) <= 0:

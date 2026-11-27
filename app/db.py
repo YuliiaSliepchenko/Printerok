@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS categories (
 );
 CREATE TABLE IF NOT EXISTS products (
   id INTEGER PRIMARY KEY,
+  sku TEXT GENERATED ALWAYS AS (printf('PO-%06d', id)) VIRTUAL,
+  deleted_at TEXT,
   title TEXT NOT NULL,
   description TEXT,
   category_slug TEXT REFERENCES categories(slug),
@@ -772,6 +774,8 @@ def audit(user_id: int | None, action: str, entity: str | None = None, entity_id
 
 # Additive migrations for databases created by earlier versions: (table, column, column DDL)
 MIGRATIONS = [
+    ("products", "deleted_at", "TEXT"),
+    ("products", "sku", "TEXT GENERATED ALWAYS AS (printf('PO-%06d', id)) VIRTUAL"),
     ("quote_request_items", "rights_verified", "INTEGER NOT NULL DEFAULT 0"),
     ("quote_request_items", "preliminary_accuracy", "TEXT NOT NULL DEFAULT 'UNKNOWN'"),
 ]
@@ -781,6 +785,6 @@ def init_db() -> None:
     conn = get_conn()
     conn.executescript(SCHEMA)
     for table, column, ddl in MIGRATIONS:
-        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_xinfo({table})")}
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")

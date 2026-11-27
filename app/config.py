@@ -72,6 +72,8 @@ def telegram_bot_ready() -> bool:
 
 
 # Telegram AI Admin: the language model only chooses a tool and its arguments; every write is a server operation the owner confirms.
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = "openrouter/free"
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 AI_MODEL = os.environ.get("HUB_AI_MODEL", "claude-opus-5-5")
 AI_EFFORT = os.environ.get("HUB_AI_EFFORT", "medium")

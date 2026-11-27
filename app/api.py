@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import catalog, config, db, drops, licenses, materials, pricing_service, providers, requests_service as rs, slicer, telegram, tools, uploads
 from .money import dec, uah_to_kop
@@ -122,8 +122,8 @@ def products(category: str | None = None, q: str | None = None, page: int = 1, p
         where.append("category_slug=?")
         params.append(category)
     if q:
-        where.append("(title LIKE ? OR description LIKE ?)")
-        params += [f"%{q}%"] * 2
+        where.append("(title LIKE ? OR description LIKE ? OR sku LIKE ?)")
+        params += [f"%{q}%"] * 3
     per_page = max(1, min(per_page, 96))
     total = db.q1(f"SELECT COUNT(*) c FROM products WHERE {' AND '.join(where)}", params)["c"]
     items = [catalog.public_product(r) for r in db.rows(db.q(f"SELECT * FROM products WHERE {' AND '.join(where)} ORDER BY id LIMIT ? OFFSET ?",
@@ -333,7 +333,7 @@ class RefIn(BaseModel):
 
 
 def _check_ref(body) -> tuple[int | None, int | None]:
-    if body.item_type == "READY_PRODUCT" and body.product_id and db.q1("SELECT 1 FROM products WHERE id=?", (body.product_id,)):
+    if body.item_type == "READY_PRODUCT" and body.product_id and db.q1("SELECT 1 FROM products WHERE id=? AND deleted_at IS NULL", (body.product_id,)):
         return body.product_id, None
     if body.item_type == "EXTERNAL_MODEL" and body.model_id and db.q1("SELECT 1 FROM external_models WHERE id=?", (body.model_id,)):
         return None, body.model_id
@@ -343,7 +343,7 @@ def _check_ref(body) -> tuple[int | None, int | None]:
 def _hydrate(items: list[dict]) -> list[dict]:
     for it in items:
         if it.get("product_id"):
-            p = db.row(db.q1("SELECT id, title, price_kop, images_json, category_slug FROM products WHERE id=?", (it["product_id"],)))
+            p = db.row(db.q1("SELECT id, title, price_kop, images_json, category_slug FROM products WHERE id=? AND deleted_at IS NULL", (it["product_id"],)))
             it["ref"] = p and {"id": p["id"], "title": p["title"], "price_kop": p["price_kop"], "image": (p["images"] or [None])[0],
                                "category": p["category_slug"], "link": f"/products/{p['id']}"}
         elif it.get("model_id"):
@@ -802,7 +802,7 @@ def dashboard():
         "models": c("SELECT COUNT(*) c FROM external_models"),
         "models_unpublished": c("SELECT COUNT(*) c FROM external_models WHERE is_published=0"),
         "licenses_unknown": c("SELECT COUNT(*) c FROM external_models WHERE commercial_license_status='UNKNOWN'"),
-        "products": c("SELECT COUNT(*) c FROM products"),
+        "products": c("SELECT COUNT(*) c FROM products WHERE deleted_at IS NULL"),
         "telegram_configured": config.telegram_configured(),
         "telegram_failed": c("SELECT COUNT(*) c FROM notifications WHERE channel='telegram' AND status='FAILED'"),
         "top_liked": tools.top_liked_models(5),
@@ -1471,7 +1471,7 @@ def telegram_resend(rid: int, background: BackgroundTasks):
 
 @admin.get("/products")
 def admin_products():
-    rows_ = db.rows(db.q("SELECT * FROM products ORDER BY id DESC"))
+    rows_ = db.rows(db.q("SELECT * FROM products WHERE deleted_at IS NULL ORDER BY id DESC"))
     cons = {r["product_id"]: r["consignment_price_kop"] for r in db.q(
         "SELECT product_id, consignment_price_kop FROM model_price_overrides WHERE product_id IS NOT NULL AND is_current=1")}
     for r in rows_:
@@ -1512,6 +1512,54 @@ def create_product(body: ProductIn, user=Depends(require_admin)):
     return {"id": pid}
 
 
+class ManualProductIn(ProductIn):
+    stock_qty: int = Field(default=0, ge=0, le=100000)
+
+
+def _product_wholesale(tiers: list[dict] | None) -> list[dict] | None:
+    if tiers is None:
+        return None
+    try:
+        result = [{"min_qty": int(t.get("min_qty") or 0), "unit_price_kop": _kop_or_none(t.get("unit_uah"))} for t in tiers]
+    except (ValueError, TypeError, OverflowError):
+        bad("Вкажіть цілу кількість для кожного оптового рівня")
+    if any(t["unit_price_kop"] is None for t in result):
+        bad("Вкажіть ціну для кожного оптового рівня")
+    return result
+
+
+@admin.post("/products/manual", dependencies=[Depends(rate("upload"))])
+async def create_manual_product(payload: str = Form(...), files: list[UploadFile] = File(default=[]), user=Depends(require_admin)):
+    try:
+        body = ManualProductIn.model_validate_json(payload)
+    except ValidationError:
+        bad("Перевірте назву, опис і початковий залишок товару", 422)
+    if len(files) > 10:
+        bad("Не більше 10 фото за раз")
+    retail = _kop_or_none(body.price_uah)
+    if retail is not None and retail <= 0:
+        bad("Ціна має бути більшою за 0")
+    consignment = _kop_or_none(body.consignment_uah)
+    wholesale = _product_wholesale(body.wholesale)
+    images = _cat(catalog.validate_images, body.images or [])
+    uploaded = []
+    try:
+        for file in files:
+            uploaded.append(_cat(catalog.save_image, file.filename or "", await file.read(config.MAX_IMAGE_BYTES + 1)))
+        with db.tx():
+            pid = _cat(catalog.create_product, user["id"], title=body.title or "", category_slug=body.category_slug,
+                       description=body.description, price_kop=retail, images=uploaded + images, is_active=bool(body.is_active))
+            if consignment is not None or wholesale:
+                _cat(catalog.set_product_trade_prices, pid, user["id"], consignment_kop=consignment, wholesale=wholesale)
+            if body.stock_qty:
+                _cat(catalog.adjust_stock, pid, user["id"], delta=body.stock_qty, reason="RECEIPT", note="Початковий залишок")
+    except Exception:
+        for url in uploaded:
+            (config.MEDIA_DIR / "uploads" / url.rsplit("/", 1)[-1]).unlink(missing_ok=True)
+        raise
+    return {"id": pid}
+
+
 @admin.patch("/products/{pid}")
 def patch_product(pid: int, body: ProductIn, user=Depends(require_admin)):
     d = body.model_dump(exclude_unset=True)
@@ -1521,15 +1569,17 @@ def patch_product(pid: int, body: ProductIn, user=Depends(require_admin)):
     with db.tx():
         _cat(catalog.update_product, pid, user["id"], fields)
         if "consignment_uah" in d or "wholesale" in d:
-            wh = None
-            if d.get("wholesale") is not None:
-                wh = [{"min_qty": int(t.get("min_qty") or 0), "unit_price_kop": _kop_or_none(t.get("unit_uah"))} for t in d["wholesale"]]
-                if any(t["unit_price_kop"] is None for t in wh):
-                    bad("Вкажіть ціну для кожного оптового рівня")
+            wh = _product_wholesale(d.get("wholesale"))
             c = d.get("consignment_uah")
             _cat(catalog.set_product_trade_prices, pid, user["id"], consignment_kop=_kop_or_none(c),
                  clear_consignment=("consignment_uah" in d and c in (None, "")), wholesale=wh)
     return _cat(catalog.admin_product, pid)
+
+
+@admin.delete("/products/{pid}")
+def delete_product(pid: int, user=Depends(require_admin)):
+    _cat(catalog.delete_product, pid, user["id"])
+    return {"ok": True}
 
 
 @admin.post("/products/{pid}/images", dependencies=[Depends(rate("upload"))])
@@ -1562,7 +1612,7 @@ class CategoryIn(BaseModel):
 
 @admin.get("/categories")
 def admin_categories():
-    counts = {r["category_slug"]: r["c"] for r in db.q("SELECT category_slug, COUNT(*) c FROM products GROUP BY category_slug")}
+    counts = {r["category_slug"]: r["c"] for r in db.q("SELECT category_slug, COUNT(*) c FROM products WHERE deleted_at IS NULL GROUP BY category_slug")}
     return [{**c, "products_count": counts.get(c["slug"], 0)} for c in db.rows(db.q("SELECT * FROM categories ORDER BY sort"))]
 
 
@@ -1799,13 +1849,14 @@ def admin_sync_drop(did: int):
 class DropItemIn(BaseModel):
     model_id: int
     colors_from: str = "palette"
+    color_ids: list[int] = Field(default_factory=list)
 
 
 @admin.post("/drops/{did}/items")
 def admin_add_drop_item(did: int, body: DropItemIn, user=Depends(require_admin)):
-    if body.colors_from not in ("palette", "previous", "none"):
-        bad("colors_from: palette | previous | none")
-    return _drp(drops.add_item, user["id"], did, body.model_id, colors_from=body.colors_from)
+    if body.colors_from not in ("manual", "palette", "previous", "none"):
+        bad("colors_from: manual | palette | previous | none")
+    return _drp(drops.add_item, user["id"], did, body.model_id, colors_from=body.colors_from, color_ids=body.color_ids)
 
 
 class DropItemPatch(BaseModel):
@@ -1869,7 +1920,7 @@ def telegram_ai_status():
     linked = db.rows(db.q("SELECT email, role, telegram_user_id FROM users WHERE telegram_user_id IS NOT NULL AND role IN ('admin','supplier')"))
     return {"bot_token_set": bool(config.TELEGRAM_BOT_TOKEN), "group_chat_set": bool(config.TELEGRAM_CHAT_ID),
             "webhook_secret_set": bool(config.TELEGRAM_WEBHOOK_SECRET), "owners": owners, "linked_accounts": linked,
-            "ai_ready": ai_admin.llm_ready(), "ai_status": ai_admin.llm_status(), "ai_model": config.AI_MODEL,
+            "ai_ready": ai_admin.llm_ready(), "ai_status": ai_admin.llm_status(), "ai_model": ai_admin.llm_model(),
             "tools": [{"name": t["name"], "description": t["description"], "write": t["write"]} for t in ai_admin.TOOLS.values()],
             "actions": db.rows(db.q("""SELECT a.id, a.tool, a.summary, a.status, a.result, a.error, a.created_at, a.decided_at, u.email
                                        FROM ai_actions a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 100""")),

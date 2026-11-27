@@ -196,6 +196,9 @@ label { display: block; font-size: 13px; font-weight: 600; color: var(--muted); 
 .card .tr .iconbtn { background: color-mix(in srgb, var(--surface) 92%, transparent); border: 0; box-shadow: var(--shadow); }
 .card .tl { position: absolute; left: 10px; top: 10px; max-width: calc(100% - 64px); pointer-events: none; display: flex; }
 .card .tl .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.card .admin-edit { position: absolute; left: 10px; bottom: 10px; border-color: var(--accent); color: var(--accent);
+  background: color-mix(in srgb, var(--surface) 92%, transparent); box-shadow: var(--shadow); }
+.card .admin-edit:hover { background: var(--accent-soft); }
 .noimg { aspect-ratio: 4/3; display: grid; place-items: center; text-align: center; padding: 18px; color: var(--muted); font-size: 13px;
   background: repeating-linear-gradient(45deg, var(--surface-2), var(--surface-2) 10px, var(--surface) 10px, var(--surface) 20px); }
 .noimg b { display: block; font-size: 30px; margin-bottom: 4px; }

@@ -290,3 +290,90 @@ def test_real_sdk_request_shape(admin, setup):
     assert {t["name"] for t in body["tools"]} == set(ai_admin.TOOLS)
     tool_result = sent[1]["body"]["messages"][-1]["content"][0]
     assert tool_result["type"] == "tool_result" and tool_result["tool_use_id"] == "tu1" and "Телеграм-партія" in tool_result["content"]
+
+def test_product_commands_without_ai(admin):
+    path = "/api/v1/products"
+    add = telegram.handle_update(pm("/product_add Каталожний тест | 25,50"))
+    action = int(add["messages"][0]["buttons"][0][0][1].split(":")[1])
+    result = press(action)
+    sku = re.search(r"PO-\d{6,}", result).group()
+    assert admin.get(path, params={"q": sku}).json()["total"] == 0
+
+    found = telegram.handle_update(pm(f"/products {sku.lower()}"))
+    assert sku in found["answer"] and "Каталожний тест" in found["answer"]
+    for field, value in (("назва", "Оновлений товар"), ("публікація", "так")):
+        edit = telegram.handle_update(pm(f"/product_edit {sku} {field} {value}"))
+        action = int(edit["messages"][0]["buttons"][0][0][1].split(":")[1])
+        assert press(action).startswith("✅")
+    items = admin.get(path, params={"q": sku}).json()["items"]
+    assert [(p["sku"], p["title"], p["price_kop"]) for p in items] == [(sku, "Оновлений товар", 2550)]
+
+def test_deleted_product_keeps_stock_history_and_disappears(admin):
+    path = f"{A}/products"
+    response = admin.post(path, json={"title": "Product to delete", "is_active": True}, headers=H)
+    response.raise_for_status()
+    pid = response.json()["id"]
+    admin.post(f"{path}/{pid}/stock", json={"delta": 2, "reason": "RECEIPT"}, headers=H).raise_for_status()
+    sku = admin.get(f"{path}/{pid}").json()["sku"]
+    with TestClient(app) as guest:
+        assert guest.delete(f"{path}/{pid}", headers=H).status_code == 403
+
+    admin.delete(f"{path}/{pid}", headers=H).raise_for_status()
+    assert admin.get(f"/api/v1/products/{pid}").status_code == 404
+    assert admin.get(f"/api/v1/products?q={sku}").json()["total"] == 0
+    assert all(product["id"] != pid for product in admin.get(path).json())
+    assert sku not in telegram.handle_update(pm(f"/products {sku}"))["answer"]
+    assert admin.patch(f"{path}/{pid}", json={"is_active": True}, headers=H).is_error
+    assert db.q1("SELECT deleted_at, stock FROM products WHERE id=?", (pid,))["stock"] == 2
+    assert db.q1("SELECT 1 FROM stock_movements WHERE product_id=?", (pid,))
+
+def test_manual_product_form_saves_complete_card(admin):
+    import json
+
+    path = f"{A}/products/manual"
+    payload = {"title": "Hand-entered product", "category_slug": "other", "description": "Entered by an administrator",
+               "stock_qty": 12, "price_uah": "150,50", "consignment_uah": "135",
+               "wholesale": [{"min_qty": 10, "unit_uah": "120"}], "is_active": True}
+    photo = {"files": ("product.png", _png(), "image/png")}
+    invalid = {**payload, "title": "Invalid manual product", "wholesale": [{"min_qty": 1, "unit_uah": "120"}]}
+    assert admin.post(path, data={"payload": json.dumps(invalid)}, files=photo, headers=H).status_code == 400
+    assert admin.get("/api/v1/products", params={"q": invalid["title"]}).json()["total"] == 0
+
+    response = admin.post(path, data={"payload": json.dumps(payload)}, files=photo, headers=H)
+    response.raise_for_status()
+    pid = response.json()["id"]
+    card = admin.get(f"{A}/products/{pid}").json()
+    assert card["description"] == payload["description"]
+    assert card["sku"] == f"PO-{pid:06d}"
+    assert (card["price_kop"], card["consignment_price_kop"], card["stock"]) == (15050, 13500, 12)
+    assert card["wholesale"] == [{"min_qty": 10, "unit_price_kop": 12000}]
+    assert card["movements"][0]["reason"] == "RECEIPT"
+    assert admin.get(card["images"][0]).content == _png()
+    assert admin.get(f"/api/v1/products/{pid}").status_code == 200
+
+    draft = admin.post(path, data={"payload": json.dumps({"title": "Manual draft"})}, headers=H)
+    draft.raise_for_status()
+    assert admin.get(f"/api/v1/products/{draft.json()['id']}").status_code == 404
+
+def test_openrouter_prepares_product_for_confirmation(admin, monkeypatch):
+    import io
+    import json
+
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "test-key")
+    calls = []
+
+    def respond(request, timeout):
+        assert request.full_url == "https://openrouter.ai/api/v1/messages"
+        payload = json.loads(request.data)
+        assert payload["model"] == "openrouter/free" and payload["tools"]
+        calls.append(payload)
+        result = use("create_product", {"title": "OpenRouter draft", "retail_price_uah": 150}) if len(calls) == 1 else say("Чернетка чекає підтвердження.")
+        return io.BytesIO(json.dumps({"type": "message", **result}).encode())
+
+    monkeypatch.setattr(ai_admin.urllib.request, "urlopen", respond)
+    out = ai_admin.handle_message(pm("Створи тестову чернетку за 150 грн")["message"])
+    assert calls[-1]["messages"][-1]["content"][0]["type"] == "tool_result"
+    assert not db.q1("SELECT id FROM products WHERE title=?", ("OpenRouter draft",))
+    action = int(out[1]["buttons"][0][0][1].split(":")[1])
+    assert press(action).startswith("✅")
+    assert db.q1("SELECT price_kop, is_active FROM products WHERE title=?", ("OpenRouter draft",))["is_active"] == 0

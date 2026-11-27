@@ -261,7 +261,20 @@
       <button type="button" class="btn sm" id="addtier">+ рівень</button>
       <div style="margin-top:12px"><label class="check"><input type="checkbox" name="allow_below_min"> Дозволити ціну нижче мінімальної (явне підтвердження)</label></div>
       <div style="display:flex;gap:8px;margin-top:12px"><button class="btn primary">Зберегти</button><button type="button" class="btn ghost danger" id="clr">Скинути ціну</button></div></form>`, (el, close) => {
-      $('#addtier', el).addEventListener('click', () => $('#tiers', el).insertAdjacentHTML('beforeend', '<div class="grid2 tier"><div class="field"><label>Від, шт</label><input data-q></div><div class="field"><label>Ціна / шт, грн</label><input data-p></div></div>'));
+      $('#delete-product', el).addEventListener('click', async (e) => {
+      const button = e.currentTarget;
+      if (!confirm(`Видалити товар «${p.title}» (${p.sku}) з каталогу? Історія заявок і складських операцій збережеться.`)) return;
+      button.disabled = true;
+      try {
+        await DEL('/admin/products/' + p.id);
+        markSaved();
+        toast('Товар видалено');
+        go('/admin/products', true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    $('#addtier', el).addEventListener('click', () => $('#tiers', el).insertAdjacentHTML('beforeend', '<div class="grid2 tier"><div class="field"><label>Від, шт</label><input data-q></div><div class="field"><label>Ціна / шт, грн</label><input data-p></div></div>'));
       $('#clr', el).addEventListener('click', async () => { await POST('/admin/model-prices', { model_ids: ids, clear: true, wholesale: [] }); toast('Скинуто'); close(); render(); });
       $('#pm', el).addEventListener('submit', async (e) => {
         e.preventDefault(); const f = e.target;
@@ -559,14 +572,14 @@
   route('/admin/products', async (_, qs) => {
     const list = await GET('/admin/products');
     const q = (qs.get('q') || '').toLowerCase(), st = qs.get('st') || '';
-    const rows = list.filter((p) => (!q || p.title.toLowerCase().includes(q)) && (!st || (st === 'on' ? p.is_active : !p.is_active)));
-    const el = shell(`<div class="section-title"><h1>Готові товари</h1><button class="btn primary" id="add">+ Новий товар</button></div>
+    const rows = list.filter((p) => (!q || p.title.toLowerCase().includes(q) || (p.sku || "").toLowerCase().includes(q)) && (!st || (st === 'on' ? p.is_active : !p.is_active)));
+    const el = shell(`<div class="section-title"><h1>Готові товари</h1><a class="btn primary" href="/admin/products/new">+ Додати товар вручну</a></div>
       <form class="toolbar" id="pf"><div class="search"><input name="q" value="${esc(qs.get('q') || '')}" placeholder="Пошук за назвою"></div>
         <select name="st"><option value="">Усі (${list.length})</option><option value="on" ${st === 'on' ? 'selected' : ''}>Опубліковані</option><option value="off" ${st === 'off' ? 'selected' : ''}>Приховані</option></select>
         <button class="btn">Знайти</button></form>
       <div class="table-wrap"><table class="t"><thead><tr><th></th><th>Назва</th><th>Категорія</th><th class="num">Роздріб</th><th class="num">Реалізація</th><th class="num">Залишок</th><th>Статус</th><th></th></tr></thead><tbody>
       ${rows.map((p) => `<tr class="clickable" data-id="${p.id}"><td style="width:60px">${p.images?.[0] ? `<img src="${esc(safeUrl(p.images[0]))}" style="width:48px;height:48px;object-fit:contain;background:var(--surface-2);border-radius:8px" alt="">` : '📦'}</td>
-        <td><a href="/admin/products/${p.id}"><b>${esc(p.title)}</b></a><div class="small muted">${(p.images || []).length} фото</div></td>
+        <td><a href="/admin/products/${p.id}"><b>${esc(p.title)}</b></a><div class="small muted">${esc(p.sku)} · ${(p.images || []).length} фото</div></td>
         <td>${esc(S.catName[p.category_slug] || p.category_slug || '')}</td>
         <td class="num">${p.price_kop != null ? uah(p.price_kop) : '<span class="muted">за запитом</span>'}</td>
         <td class="num">${p.consignment_price_kop != null ? uah(p.consignment_price_kop) : '<span class="muted">—</span>'}</td>
@@ -575,27 +588,97 @@
         <td><a class="btn sm" href="/admin/products/${p.id}">Редагувати</a></td></tr>`).join('') || '<tr><td colspan="8" class="muted">Нічого не знайдено</td></tr>'}
       </tbody></table></div>`);
     $('#pf', el).addEventListener('submit', (e) => { e.preventDefault(); const f = formObj(e.target); const u = new URLSearchParams(); if (f.q) u.set('q', f.q); if (f.st) u.set('st', f.st); go('/admin/products?' + u); });
-    el.onclick = async (e) => {
+    el.onclick = (e) => {
       const tr = e.target.closest('tr[data-id]');
-      if (tr && !e.target.closest('a,button')) return go('/admin/products/' + tr.dataset.id);
-      if (e.target.id !== 'add') return;
-      modal('Новий товар', `<form id="np"><div class="field"><label>Назва *</label><input name="title" required maxlength="200"></div>
-        <div class="field"><label>Категорія</label><select name="category_slug">${opt(S.cats.map((c) => [c.slug, c.name]))}</select></div>
-        <p class="small muted">Товар створюється прихованим. Додайте фото, ціни та залишок у картці, потім опублікуйте.</p>
-        <button class="btn primary">Створити й перейти до редагування</button></form>`, (m, close) => {
-        $('#np', m).addEventListener('submit', async (ev) => {
-          ev.preventDefault(); const r = await POST('/admin/products', { ...formObj(ev.target), is_active: false }); close(); go('/admin/products/' + r.id);
-        });
-      });
+      if (tr && !e.target.closest('a,button')) go('/admin/products/' + tr.dataset.id);
     };
+  }, { role: 'admin' });
+
+  const tierRow = (t = {}) => `<div class="grid3 tier" style="align-items:end"><div class="field"><label>Від, шт</label><input data-q type="number" min="2" value="${t.min_qty || ''}"></div>
+    <div class="field"><label>Ціна / шт, грн</label><input data-p inputmode="decimal" value="${toUah(t.unit_price_kop)}"></div>
+    <div class="field"><button type="button" class="btn ghost sm danger" data-rmtier>Прибрати</button></div></div>`;
+  const productTiers = (el) => $$('.tier', el).map((t) => ({ min_qty: +$('[data-q]', t).value, unit_uah: $('[data-p]', t).value.trim() }))
+    .filter((t) => t.min_qty || t.unit_uah);
+  const bindProductTiers = (el, form) => {
+    $('#addtier', el).addEventListener('click', () => {
+      $('#tiers', el).insertAdjacentHTML('beforeend', tierRow());
+      form.dispatchEvent(new Event('change'));
+    });
+    $('#tiers', el).addEventListener('click', (e) => {
+      if (e.target.closest('[data-rmtier]')) {
+        e.target.closest('.tier').remove();
+        form.dispatchEvent(new Event('change'));
+      }
+    });
+  };
+
+  route('/admin/products/new', () => {
+    const el = shell(`<h1>Додати товар вручну</h1>
+      <form id="new-product" class="panel">
+        <div class="grid2">
+          <label class="field">Назва *<input name="title" required maxlength="200"></label>
+          <label class="field">Категорія<select name="category_slug">${opt(S.cats.map((c) => [c.slug, c.name]), 'other')}</select></label>
+        </div>
+        <label class="field">Опис<textarea name="description" maxlength="4000" rows="4"></textarea></label>
+        <div class="grid3">
+          <label class="field">Роздрібна ціна, грн<input name="price_uah" inputmode="decimal" placeholder="За запитом"></label>
+          <label class="field">Ціна під реалізацію, грн<input name="consignment_uah" inputmode="decimal"></label>
+          <label class="field">Початковий залишок, шт.<input name="stock_qty" type="number" min="0" max="100000" value="0"></label>
+        </div>
+        <h3>Оптові ціни</h3>
+        <div id="tiers"></div>
+        <button type="button" class="btn sm" id="addtier">+ Оптовий рівень</button>
+        <h3>Фото</h3>
+        <label class="field">Завантажити фото<input id="new-product-files" type="file" accept=".jpg,.jpeg,.png,.webp" multiple></label>
+        <label class="field">Посилання на фото<textarea name="image_urls" rows="2" placeholder="Одне HTTPS-посилання на рядок"></textarea></label>
+        <p class="small muted">Перше фото стане головним. Артикул буде присвоєно після збереження.</p>
+        <label class="check"><input type="checkbox" name="is_active"> Опублікувати на сайті</label>
+        <div class="toolbar" style="margin-top:14px"><button class="btn primary" type="submit">Зберегти товар</button>
+          <a class="btn ghost" href="/admin/products">Скасувати</a></div>
+      </form>`,
+    { fallback: '/admin/products', label: 'Назад до товарів', crumbs: [H, A, ['/admin/products', 'Готові товари'], [null, 'Додати товар']] });
+
+    const form = $('#new-product', el);
+    const button = $('button[type="submit"]', form);
+    bindProductTiers(el, form);
+    let saving;
+    const save = async () => {
+      if (!form.reportValidity()) throw new Error('Перевірте поля товару');
+      if (saving) return saving;
+      const { image_urls, is_active, ...fields } = formObj(form);
+      const body = new FormData();
+      body.append('payload', JSON.stringify({ ...fields, stock_qty: Number(fields.stock_qty),
+        is_active: Boolean(is_active), images: image_urls.split(/\r?\n/).map((url) => url.trim()).filter(Boolean),
+        wholesale: productTiers(el) }));
+      for (const file of $('#new-product-files', form).files) body.append('files', file);
+      button.disabled = true;
+      saving = api('POST', '/admin/products/manual', body);
+      try {
+        const result = await saving;
+        markSaved();
+        toast('Товар збережено');
+        return result;
+      } finally {
+        saving = null;
+        button.disabled = false;
+      }
+    };
+    guardPage(form, save);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (saving) return;
+      try {
+        const result = await save();
+        go('/admin/products/' + result.id, true);
+      } catch {
+        // API shows the error and the form retains the entered values.
+      }
+    });
   }, { role: 'admin' });
 
   // ═════════ products: editor ═════════
   route('/admin/products/:id', async ({ id }) => {
     let p = await GET('/admin/products/' + encodeURIComponent(id));
-    const tierRow = (t = {}) => `<div class="grid3 tier" style="align-items:end"><div class="field"><label>Від, шт</label><input data-q type="number" min="2" value="${t.min_qty || ''}"></div>
-      <div class="field"><label>Ціна / шт, грн</label><input data-p inputmode="decimal" value="${toUah(t.unit_price_kop)}"></div>
-      <div class="field"><button type="button" class="btn ghost sm danger" data-rmtier>Прибрати</button></div></div>`;
     const photosHTML = () => (p.images || []).length ? `<div class="thumbgrid">${p.images.map((u, i) => `<div class="ti ${i ? '' : 'main'}" data-i="${i}">
         <img src="${esc(safeUrl(u))}" alt="">${i ? '' : '<span class="tag badge accent">Головне</span>'}
         <div class="bar">${i ? '<button type="button" class="btn ghost" data-ph="main" title="Зробити головним">★</button><button type="button" class="btn ghost" data-ph="left" title="Лівіше">←</button>' : ''}
@@ -605,7 +688,7 @@
     const movHTML = () => p.movements.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>Дата</th><th>Операція</th><th class="num">Зміна</th><th class="num">Залишок</th><th>Хто</th><th>Примітка</th></tr></thead><tbody>
       ${p.movements.map((m) => `<tr><td class="small">${fmtDate(m.created_at)}</td><td>${esc(p.stock_reasons[m.reason] || m.reason)}</td><td class="num">${m.delta > 0 ? '+' : ''}${m.delta}</td><td class="num">${m.balance_after}</td>
         <td class="small">${esc(m.user_name || m.source)}</td><td class="small">${esc(m.note || '')}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted small">Складських операцій ще не було.</p>';
-    const el = shell(`<div class="section-title"><h1 style="margin:0">${esc(p.title)}</h1>
+    const el = shell(`<div class="section-title"><div><h1 style="margin:0">${esc(p.title)}</h1><div class="small muted">Артикул ${esc(p.sku)}</div></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">${p.is_active ? `<a class="btn sm" href="/products/${p.id}">Переглянути на сайті</a>` : '<span class="badge">Приховано — покупці не бачать</span>'}</div></div>
       <form id="pe" class="panel"><h3>Основне</h3>
         <div class="grid2"><div class="field"><label>Назва *</label><input name="title" required maxlength="200" value="${esc(p.title)}"></div>
@@ -620,7 +703,7 @@
         <button type="button" class="btn sm" id="addtier">+ оптовий рівень</button>
         <p class="small muted" style="margin-top:8px">Ціна під реалізацію застосовується до заявок із типом співпраці «Під реалізацію»; оптовий рівень — від указаної кількості.
           Загальні відсоткові знижки за кількість — у розділі <a href="/admin/pricing-engine">Ціноутворення</a>. Погоджені заявки не змінюються.</p>
-        <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap"><button class="btn primary">Зберегти зміни</button></div>
+        <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap"><button class="btn primary">Зберегти зміни</button><button type="button" class="btn danger" id="delete-product">Видалити товар</button></div>
       </form>
       <div class="panel" data-noguard><div class="section-title"><h3 style="margin:0">Фото</h3><span class="small muted">Перше фото — головне в каталозі. Оригінальні файли не змінюються.</span></div>
         <div id="photos">${photosHTML()}</div>
@@ -640,15 +723,27 @@
     const form = $('#pe', el);
     const save = async () => {
       const f = form;
-      const wholesale = $$('.tier', el).map((t) => ({ min_qty: +$('[data-q]', t).value, unit_uah: $('[data-p]', t).value.trim() })).filter((t) => t.min_qty || t.unit_uah);
+      const wholesale = productTiers(el);
       p = { ...p, ...(await PATCH('/admin/products/' + p.id, { title: f.title.value, category_slug: f.category_slug.value, description: f.description.value,
         is_active: f.is_active.checked, price_uah: f.price_uah.value.trim(), consignment_uah: f.consignment_uah.value.trim(), wholesale })) };
       markSaved(); toast('Товар збережено — зміни вже на сайті');
     };
     guardPage(form, save);
     form.addEventListener('submit', async (e) => { e.preventDefault(); await save(); render(); });
-    $('#addtier', el).addEventListener('click', () => { $('#tiers', el).insertAdjacentHTML('beforeend', tierRow()); form.dispatchEvent(new Event('change')); });
-    $('#tiers', el).addEventListener('click', (e) => { if (e.target.closest('[data-rmtier]')) { e.target.closest('.tier').remove(); form.dispatchEvent(new Event('change')); } });
+    $('#delete-product', el).addEventListener('click', async (e) => {
+      const button = e.currentTarget;
+      if (!confirm(`Видалити товар «${p.title}» (${p.sku}) з каталогу? Історія заявок і складських операцій збережеться.`)) return;
+      button.disabled = true;
+      try {
+        await DEL('/admin/products/' + p.id);
+        markSaved();
+        toast('Товар видалено');
+        go('/admin/products', true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    bindProductTiers(el, form);
 
     const setImages = async (imgs) => { p = { ...p, ...(await PATCH('/admin/products/' + p.id, { images: imgs })) }; $('#photos', el).innerHTML = photosHTML(); };
     $('#photos', el).addEventListener('click', async (e) => {
@@ -969,7 +1064,12 @@
       $('#rows', el).innerHTML = rows.map(rowHTML).join('');
       $('#empty', el).textContent = rows.length ? '' : 'Палітра порожня — покупець вказує колір текстом, як раніше.';
       const inPal = new Set(rows.map((r) => r.color_id));
-      $('#add', el).innerHTML = lib.colors.filter((c) => c.is_active && !inPal.has(c.id)).map((c) => `<label class="${c.available && compat(c) ? '' : 'off'}" title="${esc(!compat(c) ? 'несумісний матеріал' : c.unavailable_reason || '')}"><input type="checkbox" value="${c.id}">${HUB.swatch(c)}${esc(c.name)} <span class="muted">${esc(c.material_code)}</span></label>`).join('') || '<span class="muted small">Усі активні кольори вже в палітрі</span>';
+      const activeColors = lib.colors.filter((c) => c.is_active);
+      const choices = activeColors.filter((c) => !inPal.has(c.id));
+      $('#addbtn', el).disabled = !choices.length;
+      $('#add', el).innerHTML = choices.map((c) => `<label class="${c.available && compat(c) ? '' : 'off'}" title="${esc(!compat(c) ? 'несумісний матеріал' : c.unavailable_reason || '')}"><input type="checkbox" value="${c.id}">${HUB.swatch(c)}${esc(c.name)} <span class="muted">${esc(c.material_code)}</span></label>`).join('') || (activeColors.length
+        ? '<span class="muted small">Усі активні кольори вже в палітрі</span>'
+        : '<span class="muted small">Немає активних кольорів. <a href="/admin/colors">Бібліотека кольорів</a></span>');
       const vis = rows.filter((r) => r.is_active && r.modes.length && byId[r.color_id].available && compat(byId[r.color_id]));
       $('#preview', el).innerHTML = vis.length ? `<div class="chipsel">${vis.map((r) => `<label>${HUB.swatch(byId[r.color_id])}${esc(byId[r.color_id].name)}${(r.surcharge || toUah(byId[r.color_id].surcharge_kop)) && +(r.surcharge || toUah(byId[r.color_id].surcharge_kop)) ? ` <span class="muted">+${esc(r.surcharge || toUah(byId[r.color_id].surcharge_kop))} грн</span>` : ''}</label>`).join('')}</div>`
         : '<p class="muted small">Жодного кольору: покупець побачить «немає доступних кольорів»' + (rows.length ? '' : ' (або вільне поле кольору, якщо палітра порожня)') + '.</p>';
@@ -1043,6 +1143,8 @@
     const T = d.totals;
     const inDrop = new Set(d.items.map((it) => it.model_id));
     const isPublic = ['PUBLISHED', 'CLOSED', 'IN_PRODUCTION', 'DONE'].includes(d.status);
+    const colorChoices = (colors) => colors.map((c) => `<label class="${c.available ? '' : 'off'}" title="${esc(c.unavailable_reason || '')}">
+      <input type="checkbox" value="${c.id}">${HUB.swatch(c)}${esc(c.name)} <span class="muted">${esc([c.material_code, c.manufacturer].filter(Boolean).join(' · '))}</span></label>`).join('');
     const colorRow = (iid, r, i) => { const c = byColor[r.color_id] || r.plan; const p = r.plan || {};
       const total = r.is_active || p.confirmed_retail_qty || p.confirmed_wholesale_qty
         ? num0(r.stock_qty) + num0(r.consignment_qty) + num0(r.reserve_qty) + (p.confirmed_retail_qty || 0) + (p.confirmed_wholesale_qty || 0) : 0;
@@ -1064,7 +1166,8 @@
       <label class="check"><input type="checkbox" name="is_active" ${it.is_active ? 'checked' : ''}> Модель доступна покупцям у партії</label>
       <div class="table-wrap" style="margin-top:10px"><table class="t"><thead><tr><th></th><th>Колір</th><th>Склад</th><th>Реалізація</th><th class="num">Опт (підтв.)</th><th class="num">Роздріб (підтв.)</th><th>Резерв</th><th class="num">До друку</th><th>Доплата, грн</th><th></th><th></th></tr></thead>
         <tbody data-rows></tbody></table></div>
-      <div class="chipsel" data-add data-noguard style="margin-top:10px"></div>
+      <h4>Додати кольори філаменту</h4>
+      <div class="chipsel" data-add data-noguard></div>
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn sm" data-addc>+ Додати вибрані кольори</button>
         <button class="btn primary sm">Зберегти модель</button>
         <a class="btn ghost sm" href="/admin/palettes/${it.model_id}">Палітра моделі</a>
@@ -1090,8 +1193,9 @@
         <button class="btn primary sm">Зберегти</button></form>
       <div class="panel" data-noguard><h3>Додати модель</h3><div class="toolbar" style="margin:0">
         <select id="am" style="max-width:340px">${opt(models.items.filter((m) => !inDrop.has(m.id)).map((m) => [m.id, `${m.title}${m.palette.length ? ` (палітра: ${m.palette.length})` : ''}`]))}</select>
-        <select id="af" style="width:auto"><option value="palette">кольори з палітри моделі</option><option value="previous">як у попередній партії</option><option value="none">без кольорів</option></select>
-        <button class="btn" id="addm">Додати</button></div></div>
+        <label class="field">Кольори філаменту<select id="af"><option value="manual">Вибрати з бібліотеки</option><option value="palette">З палітри моделі</option><option value="previous">З попередньої партії</option><option value="none">Без кольорів</option></select></label>
+        </div><div id="new-drop-colors" style="margin:10px 0"></div>
+        <button type="button" class="btn primary" id="addm">Додати модель</button></div>
       <div id="items">${d.items.map(itemHTML).join('') || '<div class="panel muted">У партії ще немає моделей.</div>'}</div>
       <div class="grid2" style="gap:16px">
         <div class="panel"><h3>Потреба в пластику</h3>${d.material_need.length ? `<div class="table-wrap"><table class="t"><thead><tr><th></th><th>Колір</th><th class="num">Потрібно</th><th class="num">На складі</th><th class="num">Не вистачає</th></tr></thead><tbody>
@@ -1105,11 +1209,28 @@
           <p class="small muted">Заявка потрапляє в план, коли ви її приймаєте (статус «Прийнята» і далі). Скасована заявка автоматично виходить з плану.</p>` : '<p class="muted small">Ще немає.</p>'}</div></div>`,
     { fallback: '/admin/drops', label: 'Назад до партій', crumbs: [H, A, ['/admin/drops', 'Актуальне / PRINT DROP'], [null, d.label]] });
 
+    const drawNewColors = () => {
+      const box = $('#new-drop-colors', el);
+      const model = models.items.find((m) => m.id === +$('#am', el).value);
+      box.hidden = !model || $('#af', el).value !== 'manual';
+      if (box.hidden) return;
+      const family = (code) => (code || '').trim().toUpperCase().split(/[\s+_\/-]/)[0];
+      const colors = lib.colors.filter((c) => c.is_active && (!model.model_material || family(c.material_code) === family(model.model_material)));
+      box.innerHTML = colors.length ? `<div class="chipsel">${colorChoices(colors)}</div>`
+        : `<p class="small muted">У бібліотеці немає активних кольорів${model.model_material ? ' для ' + esc(model.model_material) : ''}.
+          <a href="/admin/colors">Відкрити бібліотеку кольорів</a></p>`;
+    };
+    $('#am', el).addEventListener('change', drawNewColors);
+    $('#af', el).addEventListener('change', drawNewColors);
+    drawNewColors();
+
     const drawItem = (iid) => {
       const f = $(`[data-item="${iid}"]`, el);
       $('[data-rows]', f).innerHTML = state[iid].map((r, i) => colorRow(iid, r, i)).join('') || '<tr><td colspan="11" class="muted small">Додайте кольори нижче</td></tr>';
       const have = new Set(state[iid].map((r) => r.color_id));
-      $('[data-add]', f).innerHTML = lib.colors.filter((c) => c.is_active && !have.has(c.id)).map((c) => `<label class="${c.available ? '' : 'off'}"><input type="checkbox" value="${c.id}">${HUB.swatch(c)}${esc(c.name)} <span class="muted">${esc(c.material_code)}</span></label>`).join('');
+      const choices = lib.colors.filter((c) => c.is_active && !have.has(c.id));
+      $('[data-add]', f).innerHTML = colorChoices(choices) || '<span class="small muted">Немає інших активних кольорів. <a href="/admin/colors">Бібліотека кольорів</a></span>';
+      $('[data-addc]', f).disabled = !choices.length;
     };
     const readItem = (iid) => $$(`[data-item="${iid}"] [data-rows] tr[data-i]`, el).forEach((tr) => {
       const r = state[iid][+tr.dataset.i];
@@ -1152,8 +1273,18 @@
       if (e.target.id === 'copy') { const n = await POST(`/admin/drops/${d.id}/copy`, {}); markSaved(); return go('/admin/drops/' + n.id); }
       if (e.target.id === 'addm') {
         const mid = +$('#am', el).value; if (!mid) return toast('Немає моделей для додавання', true);
-        if (dirty.size) await saveAll();
-        await POST(`/admin/drops/${d.id}/items`, { model_id: mid, colors_from: $('#af', el).value }); toast('Модель додано'); return render();
+        const colors_from = $('#af', el).value;
+        const color_ids = colors_from === 'manual' ? $$('#new-drop-colors input:checked', el).map((c) => +c.value) : [];
+        if (colors_from === 'manual' && !color_ids.length) return toast('Оберіть кольори філаменту', true);
+        e.target.disabled = true;
+        try {
+          if (dirty.size) await saveAll();
+          await POST(`/admin/drops/${d.id}/items`, { model_id: mid, colors_from, color_ids });
+          toast('Модель додано');
+          return render();
+        } finally {
+          e.target.disabled = false;
+        }
       }
       const f = e.target.closest('form[data-item]'); if (!f) return;
       const iid = +f.dataset.item;
@@ -1190,7 +1321,7 @@
         <tr><td>Токен бота (TELEGRAM_BOT_TOKEN)</td><td>${yes(d.bot_token_set)}</td></tr>
         <tr><td>Telegram ID власника (TELEGRAM_OWNER_IDS)</td><td>${d.owners.length ? d.owners.map((o) => `<code>${esc(o.telegram_user_id)}</code> ${o.linked_email
           ? `→ ${esc(o.linked_email)}` : '<span class="badge warn">не прив’язано</span>'}`).join('<br>') : yes(false)}</td></tr>
-        <tr><td>AI-помічник (ANTHROPIC_API_KEY)</td><td>${yes(d.ai_ready, esc(d.ai_status), esc(d.ai_status))}</td></tr>
+        <tr><td>AI-помічник</td><td>${yes(d.ai_ready, esc(d.ai_status), esc(d.ai_status))}</td></tr>
         <tr><td>Група для заявок (TELEGRAM_CHAT_ID)</td><td>${yes(d.group_chat_set)}</td></tr>
         <tr><td>Секрет webhook (TELEGRAM_WEBHOOK_SECRET)</td><td>${yes(d.webhook_secret_set, 'задано', 'не задано — потрібен лише для webhook')}</td></tr>
         <tr><td>Спроби доступу від чужих акаунтів</td><td>${d.denied_attempts}</td></tr></tbody></table></div>
@@ -1199,7 +1330,7 @@
           <li>Запустіть <code>python -m app.manage telegram-poll</code>, напишіть боту <code>/whoami</code> — він покаже ваш Telegram ID.</li>
           <li>Додайте ID у <code>.env</code>: <code>TELEGRAM_OWNER_IDS=…</code> і прив'яжіть до свого акаунта:
             <code>python -m app.manage link-telegram --email ваш@email --tg-id …</code>, потім перезапустіть сервер / бота.</li>
-          <li>Для розуміння звичайного тексту й фото: <code>ANTHROPIC_API_KEY=…</code> (без ключа працюють команди й посилання на моделі).</li></ol></div>`}</div>
+          <li>Для розуміння звичайного тексту й фото: <code>OPENROUTER_API_KEY=…</code> для безкоштовного маршруту OpenRouter або <code>ANTHROPIC_API_KEY=…</code> для Claude.</li></ol></div>`}</div>
       <div class="panel"><h3>Журнал дій бота</h3>${d.actions.length ? `<div class="table-wrap"><table class="t"><thead><tr><th>№</th><th>Час</th><th>Дія</th><th>Статус</th><th>Результат</th></tr></thead><tbody>
         ${d.actions.map((a) => `<tr><td>${a.id}</td><td class="small">${fmtDate(a.created_at)}</td><td class="small"><pre style="white-space:pre-wrap;margin:0;font:inherit">${esc(a.summary)}</pre></td>
           <td><span class="badge ${(ACT[a.status] || [''])[0]}">${esc((ACT[a.status] || [a.status, a.status])[1])}</span></td><td class="small" style="max-width:320px;overflow-wrap:anywhere">${esc(a.result || a.error || '')}</td></tr>`).join('')}

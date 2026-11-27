@@ -130,8 +130,11 @@ def set_status(user_id, did: int, to: str, source="web") -> dict:
     return _drop(did)
 
 
-def add_item(user_id, did: int, model_id: int, *, colors_from: str = "palette", source="web") -> dict:
-    """colors_from: 'palette' (model palette) | 'previous' (same model in the latest earlier drop) | 'none'."""
+def add_item(user_id, did: int, model_id: int, *, colors_from: str = "palette",
+             color_ids: list[int] | None = None, source="web") -> dict:
+    """Add the model with manually selected colors, a copied set, or an empty set."""
+    if colors_from == "manual" and not color_ids:
+        raise DropError("Оберіть хоча б один колір філаменту")
     _drop(did)
     if not db.q1("SELECT 1 FROM external_models WHERE id=?", (model_id,)):
         raise DropError("Модель не знайдено")
@@ -147,7 +150,12 @@ def add_item(user_id, did: int, model_id: int, *, colors_from: str = "palette", 
                     (did, model_id, *((prev["price_retail_kop"], prev["price_wholesale_kop"], prev["wholesale_min_qty"])
                                       if prev and colors_from == "previous" else (None, None, None)), srt, now, now))
         entries = []
-        if colors_from == "palette":
+        if colors_from == "manual":
+            for cid in dict.fromkeys(color_ids or []):
+                if not materials._color(cid)["is_active"]:
+                    raise DropError("Оберіть активний колір з бібліотеки")
+                entries.append({"color_id": cid})
+        elif colors_from == "palette":
             entries = [{"color_id": e["color_id"], "surcharge_kop": e["surcharge_kop"]} for e in materials.palette(model_id) if e["is_active"]]
         elif colors_from == "previous":
             if not prev:
@@ -156,7 +164,7 @@ def add_item(user_id, did: int, model_id: int, *, colors_from: str = "palette", 
                         "consignment_qty": r["consignment_qty"], "reserve_qty": r["reserve_qty"]}
                        for r in db.q("SELECT * FROM drop_item_colors WHERE drop_item_id=? AND is_active=1 ORDER BY sort", (prev["id"],))]
         if entries:
-            set_item_colors(user_id, iid, entries, allow_incompatible=True, source=source)  # copied from an already-approved set
+            set_item_colors(user_id, iid, entries, allow_incompatible=colors_from != "manual", source=source)
         db.audit(user_id, "drop.item.add", "drops", did, {"model_id": model_id, "colors_from": colors_from}, source)
     return _item(iid)
 

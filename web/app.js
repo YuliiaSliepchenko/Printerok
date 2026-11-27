@@ -387,12 +387,14 @@ const swatch = (c, cls = '') => `<span class="sw ${cls}" style="background:${swa
 
 // ProductCard — the ONE card template for every catalog-like list (ready goods, models, favourites, collections, search).
 // Fixed 1:1 photo box (object-fit: contain, nothing cropped or stretched), 2-line title, actions pinned to the bottom.
-function ProductCard({ key, href, img, alt, external = false, noimg = '<b>📦</b>', status = '', fav = '', title, meta = '', middle = '', foot = '' }) {
+// edit: admin-only link to the item's editor (pencil in the photo's bottom-left corner).
+function ProductCard({ key, href, img, alt, external = false, noimg = '<b>📦</b>', status = '', fav = '', title, meta = '', middle = '', foot = '', edit = '' }) {
   return `<article class="card pcard" data-card data-key="${esc(key)}">
     <div class="media-wrap"><a class="media" href="${esc(href)}" tabindex="-1" aria-hidden="true">${img
       ? `<img src="${esc(safeUrl(img))}" alt="${esc(alt || title)}" loading="lazy" decoding="async"${external ? ' referrerpolicy="no-referrer"' : ''}>`
       : `<div class="noimg"><div>${noimg}</div></div>`}</a>
-      ${status ? `<span class="tl">${status}</span>` : ''}${fav ? `<span class="tr">${fav}</span>` : ''}</div>
+      ${status ? `<span class="tl">${status}</span>` : ''}${fav ? `<span class="tr">${fav}</span>` : ''}
+      ${edit ? `<a class="btn sm admin-edit" href="${esc(edit)}" title="Редагувати в адмінпанелі">✎ Редагувати</a>` : ''}</div>
     <div class="body">
       <a class="title" href="${esc(href)}" title="${esc(title)}">${esc(title)}</a>
       <div class="meta" title="${esc(meta)}">${esc(meta)}</div>
@@ -401,6 +403,7 @@ function ProductCard({ key, href, img, alt, external = false, noimg = '<b>📦</
     </div></article>`;
 }
 const gridHTML = (cards, id = '') => `<div class="cq"><div class="pgrid"${id ? ` id="${id}"` : ''} data-persist>${cards}</div></div>`;
+const isAdmin = () => S.me?.user.role === 'admin';
 const stockBadge = (p) => p.stock > 0 ? '<span class="badge ok">В наявності</span>' : '<span class="badge">Під замовлення</span>';
 
 function productCard(p, favIds) {
@@ -409,6 +412,7 @@ function productCard(p, favIds) {
     fav: heartBtn('READY_PRODUCT', p.id, favIds?.has('p' + p.id)), meta: S.catName[p.category_slug] || '',
     middle: `<div class="row"><span class="price">${p.price_kop != null ? uah(p.price_kop) : 'Ціна за запитом'}</span></div>`,
     foot: `<div class="actions">${qtyInput(1)}<button class="btn primary sm" data-act="add-product" data-id="${p.id}">До заявки</button></div>`,
+    edit: isAdmin() ? `/admin/products/${p.id}` : '',
   });
 }
 
@@ -627,13 +631,15 @@ route('/products/:id', async ({ id }) => {
     <div class="panel" data-card>
       <div class="badges"><span class="badge">${esc(S.catName[p.category_slug] || '')}</span><span class="badge ok">${p.stock > 0 ? 'В наявності: ' + p.stock : 'Під замовлення'}</span></div>
       <h1 style="margin-top:10px">${esc(p.title)}</h1>
+      <div class="small muted">Артикул ${esc(p.sku)}</div>
       <p class="muted">${esc(p.description || '')}</p>
       <div style="font-size:30px;font-weight:800;margin:10px 0">${p.price_kop != null ? uah(p.price_kop) : 'Ціна за запитом'}</div>
       ${p.wholesale?.length ? `<p class="small">Оптові ціни: ${p.wholesale.map((w) => `від ${w.min_qty} шт. — <b>${uah(w.unit_price_kop)}</b>`).join(' · ')}</p>` : ''}
       <div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${qtyInput(1)}
         <button class="btn primary" data-act="add-product" data-id="${p.id}">Додати до заявки</button>
         ${heartBtn('READY_PRODUCT', p.id, favs.has('p' + p.id))}
-        <button class="btn ghost" id="tocol">+ До колекції</button></div>
+        <button class="btn ghost" id="tocol">+ До колекції</button>
+        ${isAdmin() ? `<a class="btn admin-btn" href="/admin/products/${p.id}">✎ Редагувати</a>` : ''}</div>
       <p class="small muted" style="margin-top:14px">Готові вироби та моделі для друку можна поєднати в одній заявці.</p>
     </div></div>`;
   $$('.thumbs img').forEach((t) => t.addEventListener('click', () => { $('#mainimg').src = t.src; $$('.thumbs img').forEach((x) => x.classList.toggle('on', x === t)); }));
