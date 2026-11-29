@@ -12,7 +12,7 @@ import threading
 import urllib.error
 import urllib.request
 
-from . import ai_admin, config, db, requests_service as rs
+from . import ai_admin, config, db, partner_shops, requests_service as rs
 from .licenses import STATUS_LABELS
 from .money import fmt_uah, uah_to_kop
 from .pricing import ACCURACY
@@ -52,12 +52,15 @@ def download_file(file_id: str, *, max_bytes: int = config.MAX_IMAGE_BYTES) -> t
     return path.rsplit("/", 1)[-1], data
 
 
-def send(chat_id, text: str, buttons: list | None = None, reply_to=None) -> None:
+def send(chat_id, text: str, buttons: list | None = None, reply_to=None, *, keyboard: list[list[str]] | None = None) -> None:
     if not config.telegram_bot_ready():
         return
     payload = {"chat_id": chat_id, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
     if buttons:
         payload["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+    elif keyboard:
+        payload["reply_markup"] = {"keyboard": [[{"text": label} for label in row] for row in keyboard],
+                                   "resize_keyboard": True, "is_persistent": True}
     if reply_to:
         payload["reply_to_message_id"] = reply_to
     try:
@@ -184,10 +187,26 @@ def _download_voice(file_id: str) -> bytes:
 
 def _private_message(msg: dict, album_wait: float) -> dict:
     ready = config.telegram_bot_ready()
-    out = ai_admin.handle_message(msg, download=download_file if ready else None,
-                                  download_voice=_download_voice if ready else None, album_wait=album_wait)
+    tg_id = (msg.get("from") or {}).get("id")
+    owner = ai_admin.owner_for(tg_id)
+    user_id = owner["id"] if owner else None
+
+    def transcribe(voice):
+        if (voice.get("duration") or 0) > config.MAX_VOICE_SECONDS or (voice.get("file_size") or 0) > config.MAX_VOICE_BYTES:
+            raise ValueError("Завелике голосове")
+        return ai_admin._transcribe_voice(_download_voice(voice["file_id"]))
+
+    voice_ready = ready and (config.OPENAI_API_KEY or (config.OPENROUTER_API_KEY and config.OPENROUTER_TRANSCRIPTION_MODEL))
+    try:
+        out = partner_shops.telegram_message(msg, user_id=user_id, transcribe=transcribe if voice_ready else None,
+                                             interpret=ai_admin.shop_product_phrase if config.OPENROUTER_API_KEY else None)
+    except partner_shops.ShopError as exc:
+        out = [{"text": ai_admin._esc(exc)}]
+    if out is None:
+        out = ai_admin.handle_message(msg, download=download_file if ready else None,
+                                      download_voice=_download_voice if ready else None, album_wait=album_wait)
     for m in out:
-        send(msg["chat"]["id"], m["text"], m.get("buttons"), reply_to=msg.get("message_id"))
+        send(msg["chat"]["id"], m["text"], m.get("buttons"), reply_to=msg.get("message_id"), keyboard=m.get("keyboard"))
     return {"answer": out[0]["text"] if out else "", "messages": out}
 
 
@@ -226,6 +245,25 @@ def _menu_callback(cq: dict) -> dict:
     return {"answer": answer, "messages": [out] if out else []}
 
 
+def _partner_callback(cq: dict) -> dict:
+    chat = (cq.get("message") or {}).get("chat") or {}
+    tg_id = (cq.get("from") or {}).get("id")
+    if chat.get("type") != "private" or not tg_id or chat.get("id") != tg_id:
+        return {"answer": "Дія доступна лише в приватному чаті"}
+    owner = ai_admin.owner_for(tg_id)
+    try:
+        out = partner_shops.telegram_callback(cq["data"], tg_id, owner["id"] if owner else None)
+    except (ValueError, TypeError, KeyError) as exc:
+        out = {"text": ai_admin._esc(exc) if isinstance(exc, partner_shops.ShopError) else "Некоректна дія"}
+    if config.telegram_bot_ready():
+        try:
+            _call("answerCallbackQuery", {"callback_query_id": cq["id"]})
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            pass
+        send(tg_id, out["text"], out.get("buttons"), keyboard=out.get("keyboard"))
+    return {"answer": out["text"], "messages": [out]}
+
+
 def handle_update(update: dict, album_wait: float = 2.0) -> dict:
     """Webhook / polling handler. Returns {'answer': text} for logging/tests."""
     if not _first_time(update):
@@ -236,6 +274,8 @@ def handle_update(update: dict, album_wait: float = 2.0) -> dict:
         return _ai_callback(cq)
     if data.startswith("tm:"):
         return _menu_callback(cq)
+    if data.startswith("ps:"):
+        return _partner_callback(cq)
     msg = update.get("message") or {}
     if (msg.get("chat") or {}).get("type") == "private":
         return _private_message(msg, album_wait)

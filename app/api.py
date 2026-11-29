@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcepti
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
-from . import catalog, config, db, drops, licenses, materials, pricing_service, providers, requests_service as rs, slicer, telegram, tools, uploads
+from . import catalog, config, db, drops, licenses, materials, partner_shops, pricing_service, providers, requests_service as rs, slicer, telegram, tools, uploads
 from .money import dec, uah_to_kop
 from .pricing import ITEM_TYPES, PricingError
 from .security import (check_rate, client_ip, create_session, current_user, hash_password, public_user, rate,
@@ -1909,6 +1909,76 @@ def admin_notifications():
 @admin.get("/audit")
 def audit_log():
     return db.rows(db.q("SELECT a.*, u.name user_name FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 300"))
+
+
+def _shop_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except partner_shops.ShopError as exc:
+        bad(str(exc))
+
+
+@admin.get("/partner-shops")
+def admin_partner_shops():
+    return partner_shops.shops()
+
+
+@admin.get("/partner-shops/{shop_id}")
+def admin_partner_shop(shop_id: int):
+    return _shop_call(partner_shops.detail, shop_id)
+
+
+class PartnerStockIn(BaseModel):
+    stock_id: int | None = None
+    product_id: int | None = None
+    variant: str = Field(default="", max_length=80)
+    delta: int = Field(ge=-100000, le=100000)
+
+
+@admin.post("/partner-shops/{shop_id}/movements")
+def admin_partner_stock(shop_id: int, body: PartnerStockIn, user=Depends(require_admin)):
+    return _shop_call(partner_shops.move, shop_id, **body.model_dump(), user_id=user["id"])
+
+
+@admin.post("/partner-shops/{shop_id}/dictate/{mode}")
+async def admin_partner_dictation(shop_id: int, mode: str, text: str = Form(default="", max_length=4000),
+                                  audio: UploadFile | None = File(default=None), user=Depends(require_admin)):
+    from . import ai_admin
+
+    if mode not in ("in", "out"):
+        bad("Оберіть надходження або витрату")
+    _shop_call(partner_shops.shop, shop_id)
+    if audio is not None:
+        if not config.OPENAI_API_KEY:
+            bad("Розпізнавання голосу на сайті потребує OPENAI_API_KEY")
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            recording = await audio.read(config.MAX_VOICE_BYTES + 1)
+            text = await run_in_threadpool(ai_admin._transcribe_voice, recording, browser_recording=True)
+        except (OSError, ValueError):
+            bad("Не вдалося розпізнати голос. Повторіть запис або введіть текст.")
+    if not text.strip():
+        bad("Надиктуйте або введіть назву товару")
+    plan = _shop_call(partner_shops.plan_operation, shop_id, mode, text)
+    if plan["unique"]:
+        item_key = "product_id" if plan["kind"] == "product" else "stock_id"
+        result = _shop_call(partner_shops.move, shop_id, plan["delta"], user_id=user["id"],
+                            **{item_key: plan["candidates"][0]["id"]})
+        return {"transcript": text, "delta": plan["delta"], "result": result}
+    candidates = [{k: row[k] for k in ("id", "title", "sku", "variant")} for row in plan["candidates"]]
+    return {"transcript": text, "delta": plan["delta"], "kind": plan["kind"], "candidates": candidates}
+
+
+class PartnerMemberIn(BaseModel):
+    telegram_user_id: int
+    active: bool = True
+
+
+@admin.post("/partner-shops/{shop_id}/members")
+def admin_partner_member(shop_id: int, body: PartnerMemberIn, user=Depends(require_admin)):
+    _shop_call(partner_shops.set_member, shop_id, body.telegram_user_id, active=body.active, user_id=user["id"])
+    return {"ok": True}
 
 
 @admin.get("/telegram-ai")

@@ -201,12 +201,39 @@ def _find_colors(user, a):
     return {"colors": out}
 
 
-@tool("find_products", "Знайти готові товари каталогу за назвою або артикулом. Порожній запит — останні товари.", {"query": S})
+@tool("find_products", "Пошук готового товару за приблизною назвою, описом, кольором або артикулом. "
+      "Передавай ключові слова без «знайди», «продала» тощо. Порожній запит — останні товари.",
+      {"query": S})
 def _find_products(user, a):
-    rows = db.rows(db.q("SELECT id, sku, title, category_slug, price_kop, stock, is_active FROM products WHERE deleted_at IS NULL ORDER BY id DESC"))
-    hits = _search(rows, a.get("query", ""), lambda r: (r["title"], r["sku"]))[:20]
+    rows = db.rows(db.q("""SELECT id, sku, title, description, category_slug, price_kop, stock, is_active
+                         FROM products WHERE deleted_at IS NULL ORDER BY id DESC"""))
+    query = (a.get("query") or "").strip()
+    words = _words(query)
+    if re.fullmatch(r"PO-\d+", query, flags=re.IGNORECASE):
+        hits = [p for p in rows if p["sku"].casefold() == query.casefold()]
+    elif words:
+        scored = []
+        for p in rows:
+            titles = re.findall(r"\w+", p["title"].casefold())
+            description = re.findall(r"\w+", (p["description"] or "").casefold())
+            points = []
+            for word in words:
+                stem = word[:max(3, len(word) - 3)]
+                if word in titles:
+                    points.append(4)
+                elif len(word) >= 4 and any(t.startswith(stem) for t in titles):
+                    points.append(3)
+                elif word in description or (len(word) >= 4 and any(t.startswith(stem) for t in description)):
+                    points.append(1)
+            if points:
+                scored.append(((len(points), sum(points)), p))
+        scored.sort(key=lambda hit: hit[0], reverse=True)
+        hits = [{**p, "matched_words": score[0], "query_words": len(words)} for score, p in scored[:20]]
+    else:
+        hits = rows
     return {"products": [{"product_id": p["id"], "sku": p["sku"], "title": p["title"], "category": p["category_slug"], "retail_uah": (p["price_kop"] or 0) / 100 or None,
-                          "stock": p["stock"], "published": bool(p["is_active"])} for p in hits]}
+                          "stock": p["stock"], "published": bool(p["is_active"]),
+                          **{k: p[k] for k in ("matched_words", "query_words") if k in p}} for p in hits[:20]]}
 
 
 @tool("list_categories", "Категорії каталогу (slug і назва).")
@@ -845,6 +872,9 @@ MENU_BUTTONS = [
 ]
 
 
+KEYBOARD_LABELS = {label: callback for row in MENU_BUTTONS for label, callback in row}
+
+
 def _product_lines(products):
     return "\n".join(f"<code>{p['sku']}</code> {_esc(p['title'][:90])}" for p in products) or "Товарів не знайдено."
 
@@ -1091,6 +1121,10 @@ def handle_message(msg: dict, *, download=None, download_voice=None, album_wait:
 
     cmd, _, rest = text.partition(" ")
     cmd = cmd.split("@")[0]
+    if text == "/start" or (cmd == "/start" and not rest):
+        return [{"text": "Оберіть дію в меню PrinterOk.", "keyboard": [[label for label, _ in row] for row in MENU_BUTTONS]}]
+    if text in KEYBOARD_LABELS:
+        return [handle_menu(user, chat_id, tg_id, KEYBOARD_LABELS[text])]
     menu = {"/start": "menu", "/menu": "menu", "/help": "help", "/categories": "categories:0", "/drop_colors": "drop"}
     if cmd in menu:
         return [handle_menu(user, chat_id, tg_id, "tm:" + menu[cmd])]
@@ -1152,6 +1186,8 @@ Rules:
   After preparing, say in one line what is waiting for confirmation. Never say "done" for a prepared action.
 - Resolve names first: use find_models / find_colors / find_products / get_drop to get ids. Search words in the nominative case
   ("дракон", not "драконів"). If several items match and it is unclear which one is meant, ask instead of guessing.
+- For approximate product searches, a partial match (matched_words < query_words) is a suggestion.
+  Ask the owner to identify the product before proposing any change if the match is partial or there are plausible alternatives.
 - Never invent weights, prices, quantities, SKUs or dates. Take them only from the owner's words or from a photo label. If a required
   value is unknown, ask for it; optional unknown values are simply left out.
 - "Актуальна партія" = the current drop (drop tools without drop_number use it).
@@ -1169,14 +1205,21 @@ def _client():
     return anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY, timeout=120.0)
 
 
-def _transcribe_voice(audio: bytes) -> str:
-    if len(audio) > config.MAX_VOICE_BYTES or not audio.startswith(b"OggS"):
-        raise AIError("Очікується голосове повідомлення Telegram у форматі Ogg")
+def _transcribe_voice(audio: bytes, *, browser_recording: bool = False) -> str:
+    audio_format = "ogg" if audio.startswith(b"OggS") else None
+    if browser_recording and config.OPENAI_API_KEY:
+        if audio.startswith(b"\x1a\x45\xdf\xa3"):
+            audio_format = "webm"
+        elif audio[4:8] == b"ftyp":
+            audio_format = "mp4"
+    if len(audio) > config.MAX_VOICE_BYTES or not audio_format:
+        raise AIError("Непідтримуваний формат або розмір голосового запису")
     if config.OPENAI_API_KEY:
         boundary = secrets.token_hex(24)
         separator = f"--{boundary}\r\n".encode()
         fields = separator + b'Content-Disposition: form-data; name="model"\r\n\r\ngpt-transcribe\r\n'
-        file_header = separator + b'Content-Disposition: form-data; name="file"; filename="voice.ogg"\r\nContent-Type: audio/ogg\r\n\r\n'
+        file_header = separator + (f'Content-Disposition: form-data; name="file"; filename="voice.{audio_format}"\r\n'
+                                   f'Content-Type: audio/{audio_format}\r\n\r\n').encode()
         request = urllib.request.Request(
             "https://api.openai.com/v1/audio/transcriptions",
             data=fields + file_header + audio + f"\r\n--{boundary}--\r\n".encode(),
@@ -1200,11 +1243,23 @@ def _transcribe_voice(audio: bytes) -> str:
     return text.strip()[:4000]
 
 
-def _openrouter_message(messages: list[dict]) -> dict:
+def shop_product_phrase(text: str) -> str | None:
+    """Extract product words for suggestions only. The response cannot write stock."""
+    try:
+        response = _openrouter_message([{"role": "user", "content": text[:300]}],
+            system="Return only product search words in Ukrainian, including its color if stated. Omit quantities and action words. Do not invent details.",
+            tools_enabled=False)
+        return next((block["text"].strip()[:160] for block in response.get("content", [])
+                     if block.get("type") == "text" and block.get("text")), None)
+    except (AIError, OSError, ValueError, KeyError):
+        return None
+
+
+def _openrouter_message(messages: list[dict], *, system: str = SYSTEM, tools_enabled: bool = True) -> dict:
     request = urllib.request.Request(
         "https://openrouter.ai/api/v1/messages",
-        data=json.dumps({"model": config.OPENROUTER_MODEL, "max_tokens": 4096,
-                         "system": SYSTEM, "tools": tool_specs(), "messages": messages}).encode(),
+        data=json.dumps({"model": config.OPENROUTER_MODEL, "max_tokens": 4096 if tools_enabled else 256,
+                         "system": system, "messages": messages, **({"tools": tool_specs()} if tools_enabled else {})}).encode(),
         headers={"Authorization": f"Bearer {config.OPENROUTER_API_KEY}", "Content-Type": "application/json"},
         method="POST",
     )

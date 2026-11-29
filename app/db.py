@@ -658,6 +658,43 @@ CREATE INDEX IF NOT EXISTS ix_drop_orders_dic ON drop_orders(drop_item_color_id)
 CREATE INDEX IF NOT EXISTS ix_spools_color ON spools(color_id);
 CREATE INDEX IF NOT EXISTS ix_model_colors_model ON model_colors(model_id);
 
+CREATE TABLE IF NOT EXISTS partner_shops (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS partner_shop_members (
+  shop_id INTEGER NOT NULL REFERENCES partner_shops(id),
+  telegram_user_id INTEGER NOT NULL,
+  PRIMARY KEY (shop_id, telegram_user_id)
+);
+CREATE TABLE IF NOT EXISTS partner_shop_stock (
+  id INTEGER PRIMARY KEY,
+  shop_id INTEGER NOT NULL REFERENCES partner_shops(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  variant TEXT NOT NULL DEFAULT '',
+  variant_key TEXT NOT NULL DEFAULT '',
+  quantity INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+  UNIQUE(shop_id, product_id, variant_key)
+);
+CREATE TABLE IF NOT EXISTS partner_shop_movements (
+  id INTEGER PRIMARY KEY,
+  stock_id INTEGER NOT NULL REFERENCES partner_shop_stock(id),
+  delta INTEGER NOT NULL,
+  balance INTEGER NOT NULL,
+  user_id INTEGER REFERENCES users(id),
+  telegram_user_id INTEGER,
+  telegram_message_id INTEGER,
+  created_at TEXT NOT NULL,
+  UNIQUE (telegram_user_id, telegram_message_id)
+);
+CREATE TABLE IF NOT EXISTS partner_shop_chat (
+  telegram_user_id INTEGER PRIMARY KEY,
+  shop_id INTEGER NOT NULL REFERENCES partner_shops(id),
+  mode TEXT NOT NULL CHECK (mode IN ('in','out')),
+  pending_json TEXT,
+  updated_at TEXT NOT NULL
+);
+
 -- ───────────── Telegram AI Admin (TASK 8) ─────────────
 -- Every write the assistant proposes is stored here first and runs only after the owner presses «Підтвердити».
 CREATE TABLE IF NOT EXISTS ai_actions (

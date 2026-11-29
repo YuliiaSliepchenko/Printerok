@@ -465,3 +465,109 @@ def test_openai_key_enables_voice_transcription(admin, monkeypatch):
     messages = ai_admin.handle_message(pm(voice=voice)["message"], download_voice=lambda _: b"OggS example")
     assert "test voice" in messages[0]["text"]
     assert messages[1]["text"] == "Знайдено."
+
+def test_product_search_by_approximate_name_and_color(admin):
+    ids = []
+    for title, description in (
+        ("Брелок «Собачка»", "Сірий відтінок"),
+        ("Брелок «Собачка»", "Білий відтінок"),
+    ):
+        response = admin.post(f"{A}/products", json={"title": title, "description": description}, headers=H)
+        response.raise_for_status()
+        ids.append(response.json()["id"])
+
+    hits = ai_admin.run_read({}, "find_products", {"query": "сірого брелока собачку"})["products"]
+    assert hits[0]["product_id"] == ids[0]
+    assert hits[0]["matched_words"] == hits[0]["query_words"] == 3
+    alternate = next(p for p in hits if p["product_id"] == ids[1])
+    assert alternate["matched_words"] == 2
+
+def test_telegram_start_shows_owner_keyboard(admin, monkeypatch):
+    sent = []
+    monkeypatch.setattr(config, "telegram_bot_ready", lambda: True)
+    monkeypatch.setattr(telegram, "_call", lambda method, payload: sent.append((method, payload)))
+
+    telegram.handle_update(pm("/start"))
+    method, payload = sent[-1]
+    assert method == "sendMessage"
+    markup = payload["reply_markup"]
+    assert markup["is_persistent"] and markup["resize_keyboard"]
+    assert [[item["text"] for item in row] for row in markup["keyboard"]] == [
+        ["🏬 Магазини"], ["📥 Надходження", "📤 Витрата"]
+    ]
+    result = telegram.handle_update(pm("📤 Витрата"))
+    assert "Оберіть магазин" in result["answer"]
+    assert "inline_keyboard" in sent[-1][1]["reply_markup"]
+
+    telegram.handle_update(pm("/start", uid=OWNER + 1))
+    assert "reply_markup" not in sent[-1][1]
+
+def test_shop_sale_by_voice_matches_only_selected_store(admin, monkeypatch):
+    from app import partner_shops
+
+    seller = OWNER + 44
+    stores = {s["name"]: s["id"] for s in admin.get(f"{A}/partner-shops").json()}
+    galaxy, trend = stores["Галактика"], stores["Тренд"]
+    for store in (galaxy, trend):
+        admin.post(f"{A}/partner-shops/{store}/members", json={"telegram_user_id": seller}, headers=H).raise_for_status()
+    pid = admin.post(f"{A}/products", json={"title": "Брелок Собачка"}, headers=H).json()["id"]
+    for store, variant, qty in ((galaxy, "сірий", 3), (galaxy, "білий", 4), (trend, "сірий", 7)):
+        admin.post(f"{A}/partner-shops/{store}/movements", json={"product_id": pid, "variant": variant, "delta": qty},
+                   headers=H).raise_for_status()
+
+    welcome = telegram.handle_update(pm("/start", uid=seller))
+    assert welcome["messages"][0]["keyboard"] == partner_shops.PARTNER_BUTTONS
+    store_buttons = telegram.handle_update(pm("🏬 Магазини", uid=seller))["messages"][0]["buttons"]
+    assert {row[0][0] for row in store_buttons} == {"Галактика", "Тренд"}
+    store_menu = menu_callback(f"ps:menu:{galaxy}", seller)["messages"][0]
+    assert store_menu["buttons"] == [[("📥 Надходження", f"ps:shop:in:{galaxy}"),
+                                      ("📤 Витрата", f"ps:shop:out:{galaxy}")]]
+    assert "Немає доступу" in menu_callback(f"ps:menu:{stores['Приколи']}", seller)["answer"]
+    options = telegram.handle_update(pm("📤 Витрата", uid=seller))["messages"][0]["buttons"]
+    assert {row[0][0] for row in options} == {"Галактика", "Тренд"}
+    assert "Немає доступу" in menu_callback(f"ps:shop:out:{stores['Приколи']}", seller)["answer"]
+    assert "Галактика" in menu_callback(f"ps:shop:out:{galaxy}", seller)["answer"]
+
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "fake")
+    monkeypatch.setattr(config, "telegram_bot_ready", lambda: True)
+    monkeypatch.setattr(telegram, "_call", lambda *a, **kw: {})
+    monkeypatch.setattr(telegram, "_download_voice", lambda f: b"OggS")
+    monkeypatch.setattr(ai_admin, "_transcribe_voice", lambda voice: "сера собака продана")
+    sale = pm(uid=seller, voice={"file_id": "voice", "duration": 3}, message_id=101)
+    choices = telegram.handle_update(sale)["messages"][0]["buttons"]
+    assert len(choices) == 1 and "сірий" in choices[0][0][0]
+    assert {p["variant"]: p["quantity"] for p in partner_shops.detail(galaxy)["products"]} == {"сірий": 3, "білий": 4}
+    assert "-1" in menu_callback(choices[0][0][1], seller)["answer"]
+    assert telegram.handle_update(sale)["answer"] == "duplicate"
+    assert {p["variant"]: p["quantity"] for p in partner_shops.detail(galaxy)["products"]} == {"сірий": 2, "білий": 4}
+    assert partner_shops.detail(trend)["products"][0]["quantity"] == 7
+
+    ambiguous = telegram.handle_update(pm("собачка продана", uid=seller, message_id=102))
+    assert len(ambiguous["messages"][0]["buttons"]) == 2
+    assert {p["variant"]: p["quantity"] for p in partner_shops.detail(galaxy)["products"]} == {"сірий": 2, "білий": 4}
+
+def test_shop_web_dictation_uses_selected_direction(admin, monkeypatch):
+    shop_id = admin.get(f"{A}/partner-shops").json()[0]["id"]
+    product_id = admin.post(f"{A}/products", json={"title": "Іграшка Жирафа"}, headers=H).json()["id"]
+    base = f"{A}/partner-shops/{shop_id}"
+    admin.post(base + "/movements", json={"product_id": product_id, "variant": "жовта", "delta": 2}, headers=H).raise_for_status()
+
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "fake")
+    def transcribe(recording, *, browser_recording=False):
+        assert browser_recording and recording == b"web-recording"
+        return "Жовта жирафа продана 3 шт."
+    monkeypatch.setattr(ai_admin, "_transcribe_voice", transcribe)
+    incoming = admin.post(base + "/dictate/in", files={"audio": ("voice.webm", b"web-recording", "audio/webm")}, headers=H)
+    incoming.raise_for_status()
+    assert incoming.json()["delta"] == 3 and incoming.json()["result"]["quantity"] == 5
+
+    outgoing = admin.post(base + "/dictate/out", data={"text": "Жовта жирафа отримала 1 шт."}, headers=H)
+    outgoing.raise_for_status()
+    plan = outgoing.json()
+    assert plan["delta"] == -1 and len(plan["candidates"]) == 1
+    row = next(p for p in admin.get(base).json()["products"] if p["product_id"] == product_id)
+    assert row["quantity"] == 5
+    selected = admin.post(base + "/movements", json={"stock_id": plan["candidates"][0]["id"], "delta": plan["delta"]}, headers=H)
+    selected.raise_for_status()
+    row = next(p for p in admin.get(base).json()["products"] if p["product_id"] == product_id)
+    assert (row["received"], row["spent"], row["quantity"]) == (5, 1, 4)

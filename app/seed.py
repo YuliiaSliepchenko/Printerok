@@ -2,7 +2,7 @@
 No external-platform models are seeded: nothing is presented as fetched from a third-party API."""
 from __future__ import annotations
 
-from . import config, db, materials, pricing_service, providers
+from . import config, db, materials, partner_shops, pricing_service, providers
 from .pricing import DEFAULT_SETTINGS
 from .security import hash_password
 
@@ -145,6 +145,7 @@ def seed() -> None:
             for q, pct in ((10, "5"), (50, "10"), (200, "15")):
                 db.ex("INSERT INTO wholesale_tiers(scope, min_qty, discount_pct, is_current, created_at) VALUES ('GLOBAL',?,?,1,?)", (q, pct, now))
     seed_basic_colors()
+    partner_shops.seed()
     if not db.q1("SELECT 1 FROM pricing_rule_versions"):
         pricing_service.save_settings(DEFAULT_SETTINGS, None, "Початкові демо-налаштування")
 

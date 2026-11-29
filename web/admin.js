@@ -21,7 +21,7 @@
       [null, 'Контроль якості', SOON], [null, 'Брак', SOON]]],
     ['Матеріали', [['/admin/material-receipts', 'Надходження матеріалів'], ['/admin/colors', 'Бібліотека кольорів'],
       [null, 'Залишки матеріалів', 'у бібліотеці'], ['/admin/material-rates', 'Тарифи матеріалів'], [null, 'Резервування', 'потреба в партії']]],
-    ['Партнерські магазини', [[null, 'Магазини', SOON], [null, 'Товари під реалізацію', SOON], [null, 'Передачі товарів', SOON],
+    ['Партнерські магазини', [['/admin/partner-shops', 'Магазини'], [null, 'Товари під реалізацію', SOON], [null, 'Передачі товарів', SOON],
       [null, 'Продажі', SOON], [null, 'Повернення', SOON], [null, 'Взаєморозрахунки', SOON], [null, 'Заборгованість', SOON]]],
     ['Управління бізнесом', [[null, 'Склад', 'у картці товару'], [null, 'Фінанси', SOON], [null, 'Аналітика', SOON], [null, 'Excel', SOON],
       [null, 'Документи', SOON], ['/admin/audit', 'Telegram і аудит'], ['/admin/telegram-ai', 'Telegram AI Admin'], [null, 'Автоматизації', SOON],
@@ -1295,6 +1295,217 @@
         drawItem(iid); dirty.add(String(iid)); f.dispatchEvent(new Event('input', { bubbles: true }));
       }
     };
+  }, { role: 'admin' });
+
+  const shopModeNames = { in: 'Надходження', out: 'Витрата' };
+
+  route('/admin/partner-shops', async (_, qs) => {
+    const mode = qs.get('mode');
+    if (!Object.hasOwn(shopModeNames, mode)) {
+      shell(`<h1>Магазини</h1><div class="toolbar">
+        <a class="btn primary" href="/admin/partner-shops?mode=in">Надходження</a>
+        <a class="btn primary" href="/admin/partner-shops?mode=out">Витрата</a>
+      </div>`);
+      return;
+    }
+    const shops = await GET('/admin/partner-shops');
+    shell(`<h1>${shopModeNames[mode]}</h1><div class="toolbar">
+      ${shops.map((shop) => `<a class="btn" href="/admin/partner-shops/${shop.id}/${mode}">${esc(shop.name)}</a>`).join('')}
+    </div>`, { fallback: '/admin/partner-shops', label: 'До надходження й витрати' });
+  }, { role: 'admin' });
+
+  route('/admin/partner-shops/:id/:mode', async ({ id, mode }) => {
+    if (!Object.hasOwn(shopModeNames, mode)) return go('/admin/partner-shops', true);
+    const base = '/admin/partner-shops/' + encodeURIComponent(id);
+    const shop = await GET(base);
+    const hint = mode === 'in' ? 'Сіра собачка, 5 штук' : 'Сіра собака продана';
+    const el = shell(`<h1>${shopModeNames[mode]} · ${esc(shop.name)}</h1>
+      <div class="panel">
+        <button type="button" id="shop-voice" class="btn primary">🎙 Надиктувати</button>
+        <p class="small muted" style="margin-top:10px">Наприклад: «${hint}».</p>
+        <form class="toolbar" id="shop-dictate">
+          <input name="text" aria-label="Назва товару та кількість" placeholder="Або введіть текст" maxlength="4000" required>
+          <button class="btn">Записати</button>
+        </form>
+        <p id="shop-dictate-status" role="status" aria-live="polite"></p>
+        <div id="shop-dictate-options" class="toolbar"></div>
+      </div>
+      <div class="panel">
+        <h3>Залишки магазину</h3>
+        <div class="table-wrap"><table class="t"><thead><tr><th>Товар</th><th>Колір / варіант</th><th>Надходження</th><th>Витрата</th><th>Залишок</th></tr></thead>
+          <tbody id="shop-balances"></tbody></table></div>
+        <a class="btn ghost sm" href="${base}">Керування залишками й доступом</a>
+      </div>`, { fallback: '/admin/partner-shops?mode=' + mode, label: 'До вибору магазину' });
+    const voice = $('#shop-voice', el);
+    const status = $('#shop-dictate-status', el);
+    const choices = $('#shop-dictate-options', el);
+    const form = $('#shop-dictate', el);
+    const balances = $('#shop-balances', el);
+    const draw = (rows) => {
+      balances.innerHTML = rows.map((p) => `<tr><td>${esc(p.title)}</td><td>${esc(p.variant || '—')}</td><td>${p.received}</td><td>${p.spent}</td><td>${p.quantity} шт.</td></tr>`).join('')
+        || '<tr><td colspan="5">Ще немає надходжень.</td></tr>';
+    };
+    draw(shop.products);
+    let recorder;
+    let busy = false;
+    const setBusy = (value) => {
+      busy = value;
+      voice.disabled = value;
+      $('button', form).disabled = value;
+      $$('button', choices).forEach((button) => { button.disabled = value; });
+    };
+    const showSaved = async (product, delta) => {
+      status.textContent = `${product.title}${product.variant ? ' · ' + product.variant : ''}. ${delta > 0 ? '+' : ''}${delta} шт. Залишок: ${product.quantity} шт.`;
+      choices.replaceChildren();
+      form.reset();
+      draw((await GET(base)).products);
+    };
+    const submit = async (body) => {
+      if (busy) return;
+      choices.replaceChildren();
+      setBusy(true);
+      status.textContent = 'Обробляю…';
+      try {
+        const reply = await POST(base + '/dictate/' + mode, body);
+        if (reply.result) {
+          await showSaved(reply.result, reply.delta);
+        } else {
+          const action = mode === 'out' ? 'Списати' : 'Додати';
+          status.textContent = `${action} ${Math.abs(reply.delta)} шт. Який саме товар?`;
+          for (const product of reply.candidates) {
+            const button = document.createElement('button');
+            button.className = 'btn';
+            button.textContent = [product.title, product.variant, product.sku].filter(Boolean).join(' · ');
+            button.addEventListener('click', async () => {
+              if (busy) return;
+              setBusy(true);
+              try {
+                const field = reply.kind === 'product' ? 'product_id' : 'stock_id';
+                const result = await POST(base + '/movements', { [field]: product.id, delta: reply.delta });
+                await showSaved(result, reply.delta);
+              } catch (err) {
+                status.textContent = err.message;
+              } finally {
+                setBusy(false);
+              }
+            });
+            choices.append(button);
+          }
+        }
+      } catch (err) {
+        status.textContent = err.message;
+      } finally {
+        setBusy(false);
+      }
+    };
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submit(new FormData(form));
+    });
+    voice.addEventListener('click', async () => {
+      if (recorder?.state === 'recording') {
+        recorder.stop();
+        return;
+      }
+      if (busy) return;
+      if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+        status.textContent = 'Мікрофон недоступний. Можна ввести текст.';
+        return;
+      }
+      setBusy(true);
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recorder = new MediaRecorder(stream);
+        const chunks = [];
+        const timer = setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, 120000);
+        recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+        recorder.onstop = () => {
+          clearTimeout(timer);
+          stream.getTracks().forEach((track) => track.stop());
+          voice.textContent = '🎙 Надиктувати';
+          if (!el.isConnected) return;
+          const body = new FormData();
+          body.append('audio', new Blob(chunks, { type: recorder.mimeType }), 'voice');
+          submit(body);
+        };
+        recorder.onerror = () => {
+          clearTimeout(timer);
+          stream.getTracks().forEach((track) => track.stop());
+          voice.textContent = '🎙 Надиктувати';
+          status.textContent = 'Не вдалося записати звук.';
+        };
+        recorder.start();
+        voice.textContent = 'Завершити запис';
+        status.textContent = 'Записую…';
+      } catch {
+        stream?.getTracks().forEach((track) => track.stop());
+        status.textContent = 'Не вдалося відкрити мікрофон. Можна ввести текст.';
+      } finally {
+        setBusy(false);
+      }
+    });
+  }, { role: 'admin' });
+
+  route('/admin/partner-shops/:id', async ({ id }) => {
+    const base = '/admin/partner-shops/' + encodeURIComponent(id);
+    const [shop, products] = await Promise.all([GET(base), GET('/admin/products')]);
+    const el = shell(`<h1>${esc(shop.name)}</h1>
+      <form class="panel" id="partner-receipt">
+        <h3>Надходження або початковий залишок</h3>
+        <div class="grid3">
+          <label class="field">Товар<select name="product_id" required><option value="">Оберіть товар</option>${opt(products.map((p) => [p.id, p.title + ' · ' + p.sku]))}</select></label>
+          <label class="field">Колір або варіант<input name="variant" maxlength="80" placeholder="Наприклад, сірий"></label>
+          <label class="field">Кількість, шт.<input name="quantity" type="number" min="1" max="100000" required></label>
+        </div>
+        <button class="btn primary">Додати до залишку магазину</button>
+      </form>
+      <div class="panel"><h3>Залишки</h3>
+        <div class="table-wrap"><table class="t"><thead><tr><th>Товар</th><th>Колір / варіант</th><th>Залишок</th><th>Рух, шт.</th></tr></thead>
+          <tbody>${shop.products.map((p) => `<tr><td>${esc(p.title)}<div class="small muted">${esc(p.sku)}</div></td><td>${esc(p.variant || '—')}</td>
+            <td>${p.quantity} шт.</td><td><form data-stock="${p.id}" class="toolbar" style="margin:0">
+              <input aria-label="Зміна залишку" name="delta" type="number" min="-100000" max="100000" required placeholder="+5 або −1">
+              <button class="btn sm">Записати</button></form></td></tr>`).join('') || '<tr><td colspan="4">Ще немає надходжень.</td></tr>'}</tbody></table></div>
+      </div>
+      <div class="panel"><h3>Доступ продавців у Telegram</h3>
+        <form class="toolbar" id="partner-member"><input name="telegram_user_id" aria-label="Telegram ID продавця" inputmode="numeric" pattern="[0-9]{1,16}" required placeholder="Telegram ID з /whoami">
+          <button class="btn primary">Додати продавця</button></form>
+        ${shop.members.map((member) => `<div class="toolbar"><code>${member}</code><button class="btn sm danger" data-revoke="${member}">Відкликати доступ</button></div>`).join('')}
+      </div>
+      <div class="panel"><h3>Останні рухи</h3>
+        <div class="table-wrap"><table class="t"><thead><tr><th>Дата</th><th>Товар</th><th>Зміна</th><th>Після руху</th><th>Хто</th></tr></thead>
+          <tbody>${shop.movements.map((m) => `<tr><td>${fmtDate(m.created_at)}</td><td>${esc(m.title)} ${esc(m.variant)}</td>
+            <td>${m.delta > 0 ? '+' : ''}${m.delta}</td><td>${m.balance}</td><td>${m.telegram_user_id ? 'Telegram ' + m.telegram_user_id : 'Адмінпанель'}</td></tr>`).join('')
+            || '<tr><td colspan="5">Рухів поки немає.</td></tr>'}</tbody></table></div>
+      </div>`, { fallback: '/admin/partner-shops', label: 'До магазинів', crumbs: [H, A, ['/admin/partner-shops', 'Партнерські магазини'], [null, shop.name]] });
+
+    el.addEventListener('submit', async (event) => {
+      const form = event.target;
+      if (!form.matches('#partner-receipt, #partner-member, [data-stock]')) return;
+      event.preventDefault();
+      const fields = formObj(form);
+      const button = $('button', form);
+      button.disabled = true;
+      try {
+        if (form.id === 'partner-member') {
+          await POST(base + '/members', { telegram_user_id: Number(fields.telegram_user_id) });
+        } else if (form.id === 'partner-receipt') {
+          await POST(base + '/movements', { product_id: Number(fields.product_id), variant: fields.variant, delta: Number(fields.quantity) });
+        } else {
+          await POST(base + '/movements', { stock_id: Number(form.dataset.stock), delta: Number(fields.delta) });
+        }
+        toast('Збережено');
+        render();
+      } finally {
+        button.disabled = false;
+      }
+    });
+    el.addEventListener('click', async (event) => {
+      const button = event.target.closest('[data-revoke]');
+      if (!button || !confirm('Відкликати доступ цього продавця до магазину?')) return;
+      await POST(base + '/members', { telegram_user_id: Number(button.dataset.revoke), active: false });
+      render();
+    });
   }, { role: 'admin' });
 
   // ═════════ audit & telegram ═════════
