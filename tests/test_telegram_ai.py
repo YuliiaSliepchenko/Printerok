@@ -70,7 +70,9 @@ def admin():
 
 
 @pytest.fixture(autouse=True)
-def _no_llm():
+def _no_llm(monkeypatch):
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "")
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "")
     ai_admin.CLIENT_FACTORY = None
     yield
     ai_admin.CLIENT_FACTORY = None
@@ -130,7 +132,7 @@ def test_44_without_ai_no_fake_answers(admin):
     assert "не підключено" in r["answer"] and "ANTHROPIC_API_KEY" in r["answer"]
     assert db.q1("SELECT COUNT(*) c FROM ai_actions")["c"] == before
     assert "AI: не підключено" in telegram.handle_update(pm("/help"))["answer"]
-    assert "Голосові" in telegram.handle_update(pm(voice={"file_id": "v"}))["answer"]
+    assert "Розпізнавання голосу ще не налаштовано" in telegram.handle_update(pm(voice={"file_id": "v"}))["answer"]
     assert "Excel" in telegram.handle_update(pm(document={"file_id": "d", "mime_type": "application/vnd.ms-excel"}))["answer"]
 
 
@@ -417,3 +419,49 @@ def test_telegram_menu_drop_color_requires_confirmation(admin):
     action = int(preview["buttons"][0][0][1].split(":")[1])
     assert press(action).startswith("✅")
     assert drops.item_plan(item["id"])[0]["color_id"] == color["id"]
+
+def test_voice_prepares_product_removal(admin, monkeypatch):
+    import io
+    import json
+
+    product = admin.post(f"{A}/products", json={"title": "Voice draft"}, headers=H).json()
+    pid = product["id"]
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", "fake")
+    monkeypatch.setattr(config, "OPENROUTER_TRANSCRIPTION_MODEL", "openai/whisper-large-v3")
+    transcript = f"Видали з каталогу PO-{pid:06d}"
+    voice = {"file_id": "voice-file", "duration": 3, "file_size": 10}
+    with_llm([use("delete_product", {"product_id": pid}), say("Перевірте підтвердження.")])
+
+    def response(request, timeout):
+        assert request.full_url == "https://openrouter.ai/api/v1/audio/transcriptions"
+        payload = json.loads(request.data)
+        assert payload["language"] == "uk" and payload["input_audio"]["format"] == "ogg"
+        return io.BytesIO(json.dumps({"text": transcript}, ensure_ascii=False).encode())
+
+    monkeypatch.setattr(ai_admin.urllib.request, "urlopen", response)
+    messages = ai_admin.handle_message(pm(voice=voice)["message"], download_voice=lambda _: b"OggS test")
+    assert transcript in messages[0]["text"]
+    assert not db.q1("SELECT deleted_at FROM products WHERE id=?", (pid,))["deleted_at"]
+    action = int(messages[-1]["buttons"][0][0][1].split(":")[1])
+    assert press(action).startswith("✅")
+    assert db.q1("SELECT deleted_at FROM products WHERE id=?", (pid,))["deleted_at"]
+
+def test_openai_key_enables_voice_transcription(admin, monkeypatch):
+    import io
+
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "fake-openai")
+    with_llm([say("Знайдено.")])
+
+    def respond(request, timeout):
+        assert request.full_url == "https://api.openai.com/v1/audio/transcriptions"
+        assert request.get_header("Authorization") == "Bearer fake-openai"
+        assert request.get_header("Content-type").startswith("multipart/form-data; boundary=")
+        assert b"gpt-transcribe" in request.data and b"filename=\"voice.ogg\"" in request.data
+        assert b"OggS example" in request.data
+        return io.BytesIO(b'{"text": "test voice"}')
+
+    monkeypatch.setattr(ai_admin.urllib.request, "urlopen", respond)
+    voice = {"file_id": "voice", "duration": 2}
+    messages = ai_admin.handle_message(pm(voice=voice)["message"], download_voice=lambda _: b"OggS example")
+    assert "test voice" in messages[0]["text"]
+    assert messages[1]["text"] == "Знайдено."

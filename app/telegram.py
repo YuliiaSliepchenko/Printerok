@@ -37,17 +37,17 @@ def _call(method: str, payload: dict, timeout: int = 15) -> dict:
         return json.loads(resp.read().decode())
 
 
-def download_file(file_id: str) -> tuple[str, bytes]:
+def download_file(file_id: str, *, max_bytes: int = config.MAX_IMAGE_BYTES) -> tuple[str, bytes]:
     """Fetch a file the owner sent (photo). Size-capped; the host is fixed."""
     info = _call("getFile", {"file_id": file_id}).get("result") or {}
     path = info.get("file_path") or ""
     if not path or ".." in path:
         raise ValueError("Telegram не повернув файл")
-    if int(info.get("file_size") or 0) > config.MAX_IMAGE_BYTES:
+    if int(info.get("file_size") or 0) > max_bytes:
         raise ValueError("Фото завелике")
     with urllib.request.urlopen(f"{API}/file/bot{config.TELEGRAM_BOT_TOKEN}/{path}", timeout=30) as resp:  # noqa: S310
-        data = resp.read(config.MAX_IMAGE_BYTES + 1)
-    if len(data) > config.MAX_IMAGE_BYTES:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
         raise ValueError("Фото завелике")
     return path.rsplit("/", 1)[-1], data
 
@@ -178,8 +178,14 @@ def _first_time(update: dict) -> bool:
     return bool(db.get_conn().execute("INSERT OR IGNORE INTO tg_updates(update_id, created_at) VALUES (?,?)", (int(uid), db.now())).rowcount)
 
 
+def _download_voice(file_id: str) -> bytes:
+    return download_file(file_id, max_bytes=config.MAX_VOICE_BYTES)[1]
+
+
 def _private_message(msg: dict, album_wait: float) -> dict:
-    out = ai_admin.handle_message(msg, download=download_file if config.telegram_bot_ready() else None, album_wait=album_wait)
+    ready = config.telegram_bot_ready()
+    out = ai_admin.handle_message(msg, download=download_file if ready else None,
+                                  download_voice=_download_voice if ready else None, album_wait=album_wait)
     for m in out:
         send(msg["chat"]["id"], m["text"], m.get("buttons"), reply_to=msg.get("message_id"))
     return {"answer": out[0]["text"] if out else "", "messages": out}

@@ -17,7 +17,9 @@ from __future__ import annotations
 import base64
 import json
 import re
+import secrets
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -337,6 +339,16 @@ def _update_product(user, a, run):
     return f"Товар {p['sku']} оновлено."
 
 
+@tool("delete_product", "Видалити товар із каталогу зі збереженням історії. Для списання одиниць використовуй складську операцію.",
+      {"product_id": I}, ("product_id",), write=True)
+def _delete_product(user, a, run):
+    product = _product(a["product_id"])
+    if not run:
+        return f"Видалити з каталогу «{product['title']}» ({product['sku']})? Історія заявок і складських операцій збережеться."
+    catalog.delete_product(product["id"], user["id"], source="telegram")
+    return f"Товар {product['sku']} видалено з каталогу."
+
+
 @tool("add_product_photo", "Додати прикріплене фото до наявного товару. Використовуй URL фото власника.",
       {"product_id": I, "image_url": S}, ("product_id", "image_url"), write=True)
 def _add_product_photo(user, a, run):
@@ -430,6 +442,42 @@ def _receipt(user, a, run):
     miss = f" Невідомо: {', '.join(r['missing'])}." if r["missing"] else ""
     return (f"Надходження #{r['receipt_id']}: {count} котуш. «{r['color']['name']}»"
             + (" (новий колір у бібліотеці)" if r["created_color"] else "") + "." + miss)
+
+
+@tool("list_color_spools", "Активні котушки певного кольору та їхні залишки. Спершу знайди color_id через find_colors.",
+      {"color_id": I}, ("color_id",))
+def _list_color_spools(user, a):
+    color = materials.color_detail(_color(a["color_id"])["id"])
+    return {"color": color["name"], "spools": [
+        {"spool_id": spool["id"], "remaining_g": spool["remaining_g"]}
+        for spool in color["spools"] if spool["status"] == "ACTIVE"
+    ][:50]}
+
+
+@tool("remove_filament_stock", "Списати грами філаменту або позначити котушку порожньою. Спершу визнач точну котушку через list_color_spools. "
+      "reason: WRITE_OFF з grams або EMPTY, якщо власник сказав, що котушка порожня.",
+      {"spool_id": I, "reason": S, "grams": N}, ("spool_id", "reason"), write=True)
+def _remove_filament_stock(user, a, run):
+    spool_id = _int(a["spool_id"], "spool_id", 1)
+    reason = a["reason"]
+    if reason not in ("WRITE_OFF", "EMPTY"):
+        raise AIError("Оберіть списання грамів або порожню котушку")
+    spool = db.q1("""SELECT s.remaining_g, c.name FROM spools s JOIN colors c ON c.id=s.color_id
+                      WHERE s.id=? AND s.status='ACTIVE'""", (spool_id,))
+    if not spool:
+        raise AIError("Активну котушку не знайдено")
+    grams = None
+    if reason == "WRITE_OFF":
+        grams = materials._dec(a.get("grams"), "Грами", positive=True)
+        if grams is None or spool["remaining_g"] is None:
+            raise AIError("Для списання потрібні вага в грамах і відомий залишок котушки")
+        if grams > materials._dec(spool["remaining_g"], "Залишок"):
+            raise AIError(f"На котушці лише {spool['remaining_g']} г")
+    if not run:
+        operation = f"Списати {materials._g(grams)} г" if grams is not None else "Позначити порожньою"
+        return f"{operation}: котушка #{spool_id}, «{spool['name']}»."
+    result = materials.move_spool(user["id"], spool_id, reason, grams=grams, source="telegram")
+    return f"Котушка #{spool_id}: залишок {result['remaining_g']} г."
 
 
 @tool("update_color", "Змінити колір у бібліотеці: назву, #hex, ефект, доплату за колір (для всіх моделей), коефіцієнт ціни, активність, "
@@ -986,7 +1034,7 @@ def llm_status() -> str:
 
 
 # ═════════════ message entry point ═════════════
-def handle_message(msg: dict, *, download=None, album_wait: float = 2.0) -> list[dict]:
+def handle_message(msg: dict, *, download=None, download_voice=None, album_wait: float = 2.0) -> list[dict]:
     """A private-chat message. Returns outgoing messages [{text, buttons?}] for the transport to send.
     `download(file_id) -> (filename, bytes)` fetches a Telegram file (injected by telegram.py)."""
     frm = msg.get("from") or {}
@@ -1002,9 +1050,20 @@ def handle_message(msg: dict, *, download=None, album_wait: float = 2.0) -> list
         db.audit(None, "telegram.denied", "telegram", tg_id, {"chat": chat_id}, "telegram")
         return [{"text": "⛔ Цей бот керує магазином PrinterOk і відповідає лише власнику. Ваш Telegram ID можна дізнатися командою /whoami."}]
 
-    if msg.get("voice") or msg.get("audio") or msg.get("video_note"):
-        return [{"text": "🎙 Голосові повідомлення поки не розпізнаються: для цього потрібен окремий сервіс розпізнавання мовлення, "
-                         "він ще не підключений. Напишіть, будь ласка, текстом."}]
+    voice = msg.get("voice")
+    transcript = None
+    if voice:
+        if not download_voice or not (config.OPENAI_API_KEY or
+                                      (config.OPENROUTER_API_KEY and config.OPENROUTER_TRANSCRIPTION_MODEL)):
+            return [{"text": "🎙 Розпізнавання голосу ще не налаштовано. Напишіть команду текстом."}]
+        if voice.get("duration", 0) > config.MAX_VOICE_SECONDS or voice.get("file_size", 0) > config.MAX_VOICE_BYTES:
+            return [{"text": "🎙 Надішліть голосове до 2 хвилин і 4 МБ."}]
+        try:
+            transcript = _transcribe_voice(download_voice(voice["file_id"]))
+        except (AIError, KeyError, ValueError, OSError):
+            return [{"text": "⚠️ Не вдалося розпізнати голосове. Повторіть повідомлення або напишіть текстом."}]
+    elif msg.get("audio") or msg.get("video_note"):
+        return [{"text": "🎙 Запишіть звичайне голосове повідомлення в Telegram або напишіть текстом."}]
     doc = msg.get("document")
     photo_id = None
     if msg.get("photo"):
@@ -1075,7 +1134,9 @@ def handle_message(msg: dict, *, download=None, album_wait: float = 2.0) -> list
         return [{"text": f"🤖 AI-помічник {llm_status()}, тому звичайний текст{' і фото' if media else ''} я поки не розумію. "
                          "Доступні команди — /help. Посилання на модель можна надіслати й зараз."}]
 
-    out = converse(user, chat_id, tg_id, text, media)
+    out = converse(user, chat_id, tg_id, transcript or text, media)
+    if transcript:
+        out.insert(0, {"text": f"🎙 Розпізнано: {_esc(transcript[:600])}"})
     if media:
         db.ex(f"UPDATE tg_media SET used=1 WHERE id IN ({','.join('?' * len(media))})", [m["id"] for m in media])
     return out
@@ -1098,7 +1159,7 @@ Rules:
 - Prices are in UAH (гривні). A colour surcharge for one model = add_colors_to_models with surcharge_uah; for every model = update_color.
 - Photos the owner attached are listed with their URLs; use those exact URLs for product images or as photo_url of a receipt.
   Read spool labels carefully (material, manufacturer, colour name, article, net weight) and report what you could not read.
-- You cannot do yet: voice messages, Excel/documents, partner shops, sales/returns/payments for shops, finance reports. Say so plainly."""
+- You cannot do yet: Excel/documents, partner shops, sales/returns/payments for shops, finance reports. Say so plainly."""
 
 
 def _client():
@@ -1106,6 +1167,37 @@ def _client():
         return CLIENT_FACTORY()
     import anthropic
     return anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY, timeout=120.0)
+
+
+def _transcribe_voice(audio: bytes) -> str:
+    if len(audio) > config.MAX_VOICE_BYTES or not audio.startswith(b"OggS"):
+        raise AIError("Очікується голосове повідомлення Telegram у форматі Ogg")
+    if config.OPENAI_API_KEY:
+        boundary = secrets.token_hex(24)
+        separator = f"--{boundary}\r\n".encode()
+        fields = separator + b'Content-Disposition: form-data; name="model"\r\n\r\ngpt-transcribe\r\n'
+        file_header = separator + b'Content-Disposition: form-data; name="file"; filename="voice.ogg"\r\nContent-Type: audio/ogg\r\n\r\n'
+        request = urllib.request.Request(
+            "https://api.openai.com/v1/audio/transcriptions",
+            data=fields + file_header + audio + f"\r\n--{boundary}--\r\n".encode(),
+            headers={"Authorization": f"Bearer {config.OPENAI_API_KEY}",
+                     "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+    else:
+        request = urllib.request.Request(
+            "https://openrouter.ai/api/v1/audio/transcriptions",
+            data=json.dumps({"model": config.OPENROUTER_TRANSCRIPTION_MODEL, "language": "uk",
+                             "input_audio": {"data": base64.b64encode(audio).decode("ascii"), "format": "ogg"}}).encode(),
+            headers={"Authorization": f"Bearer {config.OPENROUTER_API_KEY}", "Content-Type": "application/json"},
+            method="POST",
+        )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        result = json.load(response)
+    text = result.get("text") if isinstance(result, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        raise AIError("Порожня транскрипція")
+    return text.strip()[:4000]
 
 
 def _openrouter_message(messages: list[dict]) -> dict:
